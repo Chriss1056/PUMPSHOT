@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { CallbackEvent } from "@shopify/polaris-types";
 import { buildInvoicePdf } from "../../lib/invoice-pdf";
 import { COMPANY, COMPANY_ADDRESS, PDF_FOOTER_LINES } from "../../lib/company";
@@ -96,7 +96,12 @@ const parseNumber = (value: string): number => {
   return Number.isFinite(n) ? n : 0;
 };
 
-export default function InvoiceGenerator() {
+interface InvoiceGeneratorProps {
+  /** True while this tab is shown. */
+  active?: boolean;
+}
+
+export default function InvoiceGenerator({ active = true }: InvoiceGeneratorProps) {
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
   const [showBetaNotice, setShowBetaNotice] = useState(true);
@@ -106,6 +111,9 @@ export default function InvoiceGenerator() {
   const [logo, setLogo] = useState<HTMLImageElement | null>(null);
   const [items, setItems] = useState<Item[]>([]);
   const [nextInvoiceId, setNextInvoiceId] = useState("");
+  const [invoiceIdError, setInvoiceIdError] = useState<string | null>(null);
+  const invoiceIdRequest = useRef(0);
+  const invoiceIdFetchedAt = useRef(0);
   const [data, setData] = useState<Data>({
     orderNumber: "",
     invoiceDate: formatInvoiceDate(),
@@ -128,19 +136,50 @@ export default function InvoiceGenerator() {
   const totals = useMemo(() => calculateTotals(items), [items]);
 
   /** Shows the number the next invoice will receive. The server assigns it on creation. */
-  const refreshNextInvoiceId = async (): Promise<void> => {
+  const refreshNextInvoiceId = useCallback(async (): Promise<void> => {
+    const request = ++invoiceIdRequest.current;
+    invoiceIdFetchedAt.current = Date.now();
+    let message: string;
     try {
-      const res = await fetch("api/invoiceid/get");
-      const json = await res.json();
-      setNextInvoiceId(json?.nextInvoiceId || "");
+      const res = await fetch("api/invoiceid/get", { cache: "no-store" });
+      const json = await res.json().catch(() => null);
+      if (request !== invoiceIdRequest.current) return; // a newer request is under way
+      if (res.ok && json?.nextInvoiceId) {
+        setNextInvoiceId(json.nextInvoiceId);
+        setInvoiceIdError(null);
+        return;
+      }
+      message = json?.error || `Rechnungsnummer konnte nicht geladen werden (HTTP ${res.status}).`;
     } catch (err) {
+      if (request !== invoiceIdRequest.current) return;
       console.error("Failed to fetch invoice_id:", err);
+      message = "Rechnungsnummer konnte nicht geladen werden.";
     }
-  };
+    // Never keep showing an outdated number.
+    setNextInvoiceId("");
+    setInvoiceIdError(message);
+  }, []);
+
+  // The counter can be changed elsewhere at any time (Shopify admin, another tab or device), so
+  // re-read it whenever this tab is shown and whenever the user comes back to the window.
+  useEffect(() => {
+    if (!active) return;
+    void refreshNextInvoiceId();
+    const onReturn = () => {
+      if (document.visibilityState !== "visible") return;
+      if (Date.now() - invoiceIdFetchedAt.current < 1000) return; // focus + visibilitychange fire together
+      void refreshNextInvoiceId();
+    };
+    window.addEventListener("focus", onReturn);
+    document.addEventListener("visibilitychange", onReturn);
+    return () => {
+      window.removeEventListener("focus", onReturn);
+      document.removeEventListener("visibilitychange", onReturn);
+    };
+  }, [active, refreshNextInvoiceId]);
 
   useEffect(() => {
     (async () => {
-      await refreshNextInvoiceId();
       try {
         const image = new Image();
         image.src = "logo.png";
@@ -331,7 +370,7 @@ export default function InvoiceGenerator() {
         <s-query-container>
           <s-grid gridTemplateColumns={TWO_COLUMNS} gap="base">
             <s-text-field label="Bestellnummer" value={data.orderNumber} onBlur={handleDataChange("orderNumber")} placeholder="z. B. 1001" autocomplete="off" />
-            <s-text-field label="Rechnungsnummer" value={nextInvoiceId} details="Wird beim Erstellen automatisch vergeben" readOnly />
+            <s-text-field label="Rechnungsnummer" value={nextInvoiceId} details="Nächste freie Nummer, wird beim Erstellen vergeben" error={invoiceIdError ?? undefined} readOnly />
             <s-date-field label="Rechnungsdatum" value={atToIso(data.invoiceDate)} onChange={handleDateChange("invoiceDate")} error={fieldErrors.invoiceDate} required />
             <s-date-field label="Lieferdatum" value={atToIso(data.deliveryDate)} onChange={handleDateChange("deliveryDate")} error={fieldErrors.deliveryDate} required />
             <s-select label="Zahlungsart" value={data.paymenttype} onChange={handlePaymentTypeChange} required>

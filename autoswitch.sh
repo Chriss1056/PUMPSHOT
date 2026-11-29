@@ -110,6 +110,8 @@ main() {
 
   docker compose version >/dev/null 2>&1 || fail "Docker Compose v2 ('docker compose') is required."
   [[ -f .env ]] || fail "No .env file found in $(pwd). Create it before deploying."
+  # docker-compose.yml declares the volume as external; this is a no-op if it already exists.
+  docker volume create "$DATA_VOLUME" >/dev/null
 
   if [[ "${1:-}" == "--rollback" ]]; then
     remove_legacy_container

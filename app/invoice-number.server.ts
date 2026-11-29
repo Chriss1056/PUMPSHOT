@@ -7,6 +7,11 @@ import type { AdminApiContext } from "@shopify/shopify-app-react-router/server";
  * NEXT number to hand out; every order stores its own number in its `pumpshot.invoice_id`
  * metafield.
  *
+ * The shop metafield is the source of truth and may be changed by hand at any time (e.g. in
+ * Shopify admin): every allocation and every preview reads it fresh, and a manual value is
+ * used as is, also when it is lower than numbers handed out before. A value that isn't a
+ * valid invoice number is rejected instead of silently restarting the sequence at 00001.
+ *
  * All allocations (orders/create webhook, manual invoices, PDFs for orders that were missed)
  * go through `withInvoiceLock`, so within this process two invoices can never receive the
  * same number. The app runs as a single container, so an in-process lock is sufficient.
@@ -16,10 +21,26 @@ export const INVOICE_NAMESPACE = "pumpshot";
 export const INVOICE_KEY = "invoice_id";
 const TIME_ZONE = "Europe/Vienna";
 
+/** The shop counter holds something that isn't a valid invoice number. */
+export class InvoiceCounterError extends Error {
+  constructor(value: string) {
+    super(
+      `Der Rechnungszähler (Shop-Metafeld ${INVOICE_NAMESPACE}.${INVOICE_KEY}) enthält „${value}“. ` +
+        `Erwartet wird die nächste Rechnungsnummer im Format JJJJ-NNNNN, z. B. ${fiscalYear()}-00001.`,
+    );
+    this.name = "InvoiceCounterError";
+  }
+}
+
 // State lives on globalThis so it survives module re-evaluation during dev (HMR).
 const state = globalThis as typeof globalThis & {
   __pumpshotInvoiceLock?: Promise<void>;
-  __pumpshotLastIssued?: string;
+  /**
+   * Only set while advancing the counter failed after a number was used: `stale` is the value
+   * still stored in the shop metafield, `next` the value that should have been written. As soon
+   * as the stored value differs from `stale` (written later, or edited by hand), it is ignored.
+   */
+  __pumpshotPendingCounter?: { stale: string | null; next: string };
 };
 
 // ────────────────────────────────────────────────────────
@@ -47,32 +68,24 @@ function formatInvoiceId({ year, seq }: ParsedId): string {
   return `${year}-${String(seq).padStart(5, "0")}`;
 }
 
-function isAfter(a: ParsedId, b: ParsedId): boolean {
-  return a.year > b.year || (a.year === b.year && a.seq > b.seq);
-}
-
 /**
  * The number the next invoice will receive, given the stored counter.
  *
- * - Missing/malformed counter, or a counter from a previous year → `${year}-00001`.
- * - A counter from a *later* year is kept as is (never move backwards).
- * - `lastIssued` (the last number handed out by this process) is a safety net in case writing
- *   the counter failed: the result is always greater than it.
+ * - No counter yet → `${year}-00001`.
+ * - A counter from a previous year → `${year}-00001` (new numbering every year).
+ * - A counter from this or a later year is used as is.
+ * - Anything else → `InvoiceCounterError` (never guess, that could produce duplicates).
  */
 export function resolveNextInvoiceId(
   counter: string | null | undefined,
-  lastIssued?: string | null,
   year: number = fiscalYear(),
 ): string {
-  const fromCounter = parseInvoiceId(counter);
-  let next: ParsedId =
-    fromCounter && fromCounter.year >= year ? fromCounter : { year, seq: 1 };
+  const raw = (counter ?? "").trim();
+  if (!raw) return formatInvoiceId({ year, seq: 1 });
 
-  const last = parseInvoiceId(lastIssued);
-  if (last && last.year >= year && !isAfter(next, last)) {
-    next = { year: last.year, seq: last.seq + 1 };
-  }
-  return formatInvoiceId(next);
+  const parsed = parseInvoiceId(raw);
+  if (!parsed || parsed.seq < 1) throw new InvoiceCounterError(raw);
+  return formatInvoiceId(parsed.year >= year ? parsed : { year, seq: 1 });
 }
 
 export function incrementInvoiceId(invoiceId: string): string {
@@ -81,12 +94,10 @@ export function incrementInvoiceId(invoiceId: string): string {
   return formatInvoiceId({ year: parsed.year, seq: parsed.seq + 1 });
 }
 
-function rememberIssued(invoiceId: string): void {
-  const current = parseInvoiceId(state.__pumpshotLastIssued);
-  const issued = parseInvoiceId(invoiceId);
-  if (issued && (!current || isAfter(issued, current))) {
-    state.__pumpshotLastIssued = invoiceId;
-  }
+/** The stored counter, unless this process failed to advance it and nobody changed it since. */
+function effectiveCounter(stored: string | null): string | null {
+  const pending = state.__pumpshotPendingCounter;
+  return pending && pending.stale === stored ? pending.next : stored;
 }
 
 // ────────────────────────────────────────────────────────
@@ -160,6 +171,19 @@ async function readCounter(
   return { shopId, counter: json.data?.shop?.metafield?.value ?? null };
 }
 
+/** Reads the counter for an allocation (call inside the lock). */
+async function readCounterForAllocation(
+  admin: AdminApiContext,
+): Promise<{ shopId: string; counter: string | null; invoiceId: string }> {
+  const { shopId, counter } = await readCounter(admin);
+  const pending = state.__pumpshotPendingCounter;
+  if (pending && pending.stale !== counter) {
+    // The counter was written or edited since the failed write: the stored value wins.
+    state.__pumpshotPendingCounter = undefined;
+  }
+  return { shopId, counter, invoiceId: resolveNextInvoiceId(effectiveCounter(counter)) };
+}
+
 export async function getOrderInvoiceId(
   admin: AdminApiContext,
   orderGid: string,
@@ -196,6 +220,7 @@ async function setInvoiceMetafield(
   }
 }
 
+/** Sets the shop counter to the number after `issued`. Returns false if every attempt failed. */
 async function advanceCounter(
   admin: AdminApiContext,
   shopId: string,
@@ -206,6 +231,7 @@ async function advanceCounter(
   for (let attempt = 1; attempt <= attempts; attempt++) {
     try {
       await setInvoiceMetafield(admin, shopId, next);
+      state.__pumpshotPendingCounter = undefined;
       return true;
     } catch (err) {
       console.error(
@@ -217,6 +243,47 @@ async function advanceCounter(
   return false;
 }
 
+/** Marks `invoiceId` as used. If the counter can't be written, this process remembers it. */
+async function markUsed(
+  admin: AdminApiContext,
+  shopId: string,
+  storedCounter: string | null,
+  invoiceId: string,
+): Promise<void> {
+  if (await advanceCounter(admin, shopId, invoiceId)) return;
+  const next = incrementInvoiceId(invoiceId);
+  state.__pumpshotPendingCounter = { stale: storedCounter, next };
+  console.error(
+    `[invoice] ${invoiceId} was used but the shop counter could not be advanced. This process ` +
+      `continues with ${next}; if the app restarts before the next invoice, set ` +
+      `${INVOICE_NAMESPACE}.${INVOICE_KEY} to ${next} by hand.`,
+  );
+}
+
+/**
+ * Safety net after orderCreate: makes sure the new order carries its number, even if Shopify
+ * dropped the metafield from the input. Runs inside the lock, so the orders/create webhook
+ * (which waits for the lock) finds the number and doesn't hand out a second one.
+ */
+async function ensureOrderInvoiceId(
+  admin: AdminApiContext,
+  orderGid: string,
+  invoiceId: string,
+): Promise<void> {
+  try {
+    const current = await getOrderInvoiceId(admin, orderGid);
+    if (current === invoiceId) return;
+    if (current) {
+      console.error(`[invoice] ${orderGid} was created with ${invoiceId} but carries ${current}.`);
+      return;
+    }
+    await setInvoiceMetafield(admin, orderGid, invoiceId);
+    console.warn(`[invoice] ${orderGid} had no invoice id after orderCreate; set it to ${invoiceId}.`);
+  } catch (err) {
+    console.error(`[invoice] could not verify the invoice id of ${orderGid}:`, err);
+  }
+}
+
 // ────────────────────────────────────────────────────────
 //  Public API
 // ────────────────────────────────────────────────────────
@@ -224,7 +291,7 @@ async function advanceCounter(
 /** The number the next invoice will receive (read-only, for display). */
 export async function peekNextInvoiceId(admin: AdminApiContext): Promise<string> {
   const { counter } = await readCounter(admin);
-  return resolveNextInvoiceId(counter, state.__pumpshotLastIssued);
+  return resolveNextInvoiceId(effectiveCounter(counter));
 }
 
 /**
@@ -240,11 +307,10 @@ export async function assignInvoiceIdToOrder(
     const existing = await getOrderInvoiceId(admin, orderGid);
     if (existing) return existing;
 
-    const { shopId, counter } = await readCounter(admin);
-    const invoiceId = resolveNextInvoiceId(counter, state.__pumpshotLastIssued);
-
-    await setInvoiceMetafield(admin, shopId, incrementInvoiceId(invoiceId));
-    rememberIssued(invoiceId);
+    const { shopId, invoiceId } = await readCounterForAllocation(admin);
+    if (!(await advanceCounter(admin, shopId, invoiceId))) {
+      throw new Error(`Could not advance the invoice counter past ${invoiceId}`);
+    }
     await setInvoiceMetafield(admin, orderGid, invoiceId);
 
     return invoiceId;
@@ -253,38 +319,29 @@ export async function assignInvoiceIdToOrder(
 
 /**
  * Create a new order that carries the next invoice number. `create` receives the number and
- * reports whether the order was created. The counter is only advanced when it was, so failed
- * validation (userErrors) doesn't burn a number.
+ * returns the id of the created order (null if Shopify rejected it). The counter is only
+ * advanced when an order was created, so failed validation (userErrors) doesn't burn a number.
  */
 export async function createOrderWithInvoiceId<T>(
   admin: AdminApiContext,
-  create: (invoiceId: string) => Promise<{ created: boolean; result: T }>,
+  create: (invoiceId: string) => Promise<{ orderId: string | null; result: T }>,
 ): Promise<{ invoiceId: string; created: boolean; result: T }> {
   return withInvoiceLock(async () => {
-    const { shopId, counter } = await readCounter(admin);
-    const invoiceId = resolveNextInvoiceId(counter, state.__pumpshotLastIssued);
+    const { shopId, counter, invoiceId } = await readCounterForAllocation(admin);
 
-    let outcome: { created: boolean; result: T };
+    let outcome: { orderId: string | null; result: T };
     try {
       outcome = await create(invoiceId);
     } catch (err) {
       // Unknown whether Shopify created the order: burn the number rather than risk a duplicate.
-      rememberIssued(invoiceId);
-      await advanceCounter(admin, shopId, invoiceId);
+      await markUsed(admin, shopId, counter, invoiceId);
       throw err;
     }
 
-    if (outcome.created) {
-      rememberIssued(invoiceId);
-      const advanced = await advanceCounter(admin, shopId, invoiceId);
-      if (!advanced) {
-        console.error(
-          `[invoice] ${invoiceId} was used but the shop counter could not be advanced. ` +
-            `This process will keep counting correctly; set pumpshot.invoice_id to ` +
-            `${incrementInvoiceId(invoiceId)} if the app restarts before the next invoice.`,
-        );
-      }
+    if (outcome.orderId) {
+      await markUsed(admin, shopId, counter, invoiceId);
+      await ensureOrderInvoiceId(admin, outcome.orderId, invoiceId);
     }
-    return { invoiceId, ...outcome };
+    return { invoiceId, created: outcome.orderId !== null, result: outcome.result };
   });
 }

@@ -1,8 +1,10 @@
 import type { ActionFunctionArgs } from "react-router";
+import type { AdminApiContext } from "@shopify/shopify-app-react-router/server";
 import { authenticate } from "../shopify.server";
 import {
   INVOICE_KEY,
   INVOICE_NAMESPACE,
+  InvoiceCounterError,
   createOrderWithInvoiceId,
 } from "../invoice-number.server";
 
@@ -247,26 +249,14 @@ const SHOP_CURRENCY_QUERY = `#graphql
   }
 `;
 
+// Only what the app needs: every extra field is another chance for a partial error after the
+// order already exists. The invoice id metafield is verified separately (ensureOrderInvoiceId).
 const ORDER_CREATE_MUTATION = `#graphql
   mutation orderCreate($order: OrderCreateOrderInput!) {
     orderCreate(order: $order) {
       order {
         id
         name
-        customer {
-          id
-          firstName
-          lastName
-          defaultEmailAddress {
-            emailAddress
-          }
-        }
-        metafield(namespace: "pumpshot", key: "invoice_id") {
-          id
-          namespace
-          key
-          value
-        }
       }
       userErrors {
         field
@@ -290,6 +280,55 @@ function jsonResponse(body: object, status = 200) {
 interface UserError {
   field?: string[] | string | null;
   message: string;
+}
+
+interface OrderCreatePayload {
+  order: { id: string; name: string } | null;
+  userErrors: UserError[];
+}
+
+interface GraphqlBody {
+  data?: { orderCreate?: Partial<OrderCreatePayload> | null } | null;
+  errors?: { graphQLErrors?: unknown[] } | unknown;
+}
+
+/** The response body the admin client attaches to the error it throws on GraphQL errors. */
+function errorBody(err: unknown): GraphqlBody | null {
+  const body = (err as { body?: unknown } | null)?.body;
+  return body && typeof body === "object" ? (body as GraphqlBody) : null;
+}
+
+function graphqlErrorDetails(body: GraphqlBody | null): string {
+  const errors = body?.errors as { graphQLErrors?: unknown[] } | undefined;
+  return JSON.stringify(errors?.graphQLErrors ?? errors ?? null);
+}
+
+/**
+ * Runs orderCreate. The admin client throws on ANY GraphQL error, also when Shopify created the
+ * order and only part of the response failed ("Partial" in the API logs). Treating that as a
+ * failure would report an existing order as not created, so the payload is taken from the error.
+ */
+async function runOrderCreate(
+  admin: AdminApiContext,
+  order: ReturnType<typeof buildOrderInput>,
+): Promise<OrderCreatePayload> {
+  let body: GraphqlBody;
+  try {
+    const response = await admin.graphql(ORDER_CREATE_MUTATION, { variables: { order } });
+    body = await response.json();
+  } catch (err) {
+    const partial = errorBody(err);
+    if (!partial?.data?.orderCreate?.order?.id) throw err;
+    console.warn(
+      `[orderCreate] ${partial.data.orderCreate.order.id} was created, but the response contained ` +
+        `GraphQL errors: ${graphqlErrorDetails(partial)}`,
+    );
+    body = partial;
+  }
+  return {
+    order: body.data?.orderCreate?.order ?? null,
+    userErrors: body.data?.orderCreate?.userErrors ?? [],
+  };
 }
 
 export async function action({ request }: ActionFunctionArgs) {
@@ -322,17 +361,12 @@ export async function action({ request }: ActionFunctionArgs) {
     const { invoiceId, created, result } = await createOrderWithInvoiceId(
       admin,
       async (allocatedId) => {
-        const orderInput = buildOrderInput(items, totals, data, allocatedId, shopCurrency);
-        const response = await admin.graphql(ORDER_CREATE_MUTATION, {
-          variables: { order: orderInput },
-        });
-        const json = await response.json();
-        const userErrors: UserError[] = json.data?.orderCreate?.userErrors ?? [];
-        const order = json.data?.orderCreate?.order ?? null;
-        return {
-          created: userErrors.length === 0 && order !== null,
-          result: { order, userErrors },
-        };
+        const payload = await runOrderCreate(
+          admin,
+          buildOrderInput(items, totals, data, allocatedId, shopCurrency),
+        );
+        // An order that exists has used its number, whatever else the response says.
+        return { orderId: payload.order?.id ?? null, result: payload };
       },
     );
 
@@ -342,10 +376,16 @@ export async function action({ request }: ActionFunctionArgs) {
         : [{ field: "general", message: "Shopify hat keine Bestellung angelegt." }];
       return jsonResponse({ success: false, errors }, 422);
     }
+    if (result.userErrors.length > 0) {
+      console.warn(`[orderCreate] ${result.order?.id} created with userErrors:`, result.userErrors);
+    }
 
     return jsonResponse({ success: true, invoiceId, order: result.order });
   } catch (err: unknown) {
-    console.error("orderCreate failed:", err);
+    if (err instanceof InvoiceCounterError) {
+      return jsonResponse({ success: false, errors: [{ field: "invoiceId", message: err.message }] }, 409);
+    }
+    console.error("orderCreate failed:", err, graphqlErrorDetails(errorBody(err)));
     const message = err instanceof Error ? err.message : "Unknown error";
     return jsonResponse(
       {

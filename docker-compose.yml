@@ -36,6 +36,9 @@ services:
 
 volumes:
   pumpshot-data:
-    # Fixed name so it is the same volume the earlier `docker run -v pumpshot-data:...`
-    # setup used, and so it isn't prefixed with the project name.
+    # Created outside Compose (autoswitch.sh runs `docker volume create pumpshot-data`), so
+    # `docker compose down -v` can never delete the session database. Fixed name: the same
+    # volume the earlier `docker run -v pumpshot-data:...` setup used.
+    # Manual first start without autoswitch.sh: `docker volume create pumpshot-data` first.
     name: pumpshot-data
+    external: true

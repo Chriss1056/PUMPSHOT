@@ -6,6 +6,7 @@ import path from "path";
 import {
   INVOICE_KEY,
   INVOICE_NAMESPACE,
+  InvoiceCounterError,
   assignInvoiceIdToOrder,
 } from "../invoice-number.server";
 import { buildInvoicePdf, type PdfImage } from "../lib/invoice-pdf";
@@ -308,7 +309,12 @@ export const action = async ({ request }: { request: Request }) => {
       return errorResponse("POS-Bestellungen erhalten keine Rechnungsnummer.", 409);
     }
     // The orders/create webhook missed this order (e.g. no session at the time): assign now.
-    invoiceId = await assignInvoiceIdToOrder(admin, orderId);
+    try {
+      invoiceId = await assignInvoiceIdToOrder(admin, orderId);
+    } catch (err) {
+      if (err instanceof InvoiceCounterError) return errorResponse(err.message, 409);
+      throw err;
+    }
     console.log(`[invoice] assigned missing invoice id ${invoiceId} to ${orderId}`);
   }
 

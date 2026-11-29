@@ -38,7 +38,10 @@ docker image ls pumpshot     # available versions (current / previous / v…)
 
 - Secrets come from `.env` at runtime and are never copied into the image.
 - The Shopify session database lives on the Docker volume `pumpshot-data`. It survives
-  updates, rollbacks and `docker compose down` (only `docker compose down -v` deletes it).
+  updates, rollbacks, `docker compose down` and even `docker compose down -v` (the volume is
+  created by `autoswitch.sh`, outside Compose). Only `docker volume rm pumpshot-data` deletes it.
+- Starting without `autoswitch.sh` on a fresh server: run `docker volume create pumpshot-data`
+  once before `docker compose up -d`.
 - First switch from the old `docker run` setup: the script removes the old `pumpshot`
   container itself. If `pumpshot-data` is new or empty, open the app once in Shopify admin
   so the session is created again.

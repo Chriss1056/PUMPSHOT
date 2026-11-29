@@ -13,17 +13,22 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
   return null;
 };
 
+interface TabProps {
+  /** True while the tab is shown (tabs stay mounted when hidden). */
+  active: boolean;
+}
+
 const TABS = [
   {
     label: "Rechnungsgenerator",
-    Component: lazyWithFallback(
+    Component: lazyWithFallback<TabProps>(
       () => import("../components/_index/InvoiceGenerator"),
       () => <SectionNotFound tab="Rechnungsgenerator" />,
     ),
   },
   {
     label: "Kassenbuch",
-    Component: lazyWithFallback(
+    Component: lazyWithFallback<TabProps>(
       () => import("../components/_index/CashBook"),
       () => <SectionNotFound tab="Kassenbuch" />,
     ),
@@ -68,7 +73,7 @@ export default function Index() {
                   </s-section>
                 }
               >
-                <Component />
+                <Component active={index === activeTabIndex} />
               </Suspense>
             </div>
           ) : null,
