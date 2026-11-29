@@ -1,0 +1,41 @@
+# PUMPSHOT production setup.
+#
+# Normal use: ./autoswitch.sh  (pull, build, health-check, switch, roll back on failure)
+#
+# Manual commands (run in this folder):
+#   docker compose ps                 status (including health)
+#   docker compose logs -f            follow the app log
+#   docker compose restart            restart the running version
+#   docker compose up -d              start the version tagged pumpshot:current
+#
+# Secrets come from .env at runtime; they are never baked into the image (.dockerignore).
+
+name: pumpshot
+
+services:
+  app:
+    # autoswitch.sh builds pumpshot:v<version> and moves the "current" tag to it once it
+    # passed the health check. `build` is only used when no pumpshot:current exists yet.
+    image: pumpshot:current
+    build: .
+    container_name: pumpshot
+    restart: unless-stopped
+    env_file: .env
+    ports:
+      - "3000:3000"
+    volumes:
+      # Shopify session database. Survives new versions, so webhooks keep working
+      # right after a switch without reopening the app.
+      - pumpshot-data:/app/data
+    # The health check itself is defined in the Dockerfile (GET /healthz).
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+volumes:
+  pumpshot-data:
+    # Fixed name so it is the same volume the earlier `docker run -v pumpshot-data:...`
+    # setup used, and so it isn't prefixed with the project name.
+    name: pumpshot-data

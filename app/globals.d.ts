@@ -46,6 +46,8 @@ interface ShopifyAppItem {
 }
 
 interface Item {
+  /** Client-side row key (not sent anywhere). */
+  uid?: number;
   description: string;
   quantity: number;
   net: number;

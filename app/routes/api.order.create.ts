@@ -1,5 +1,10 @@
 import type { ActionFunctionArgs } from "react-router";
 import { authenticate } from "../shopify.server";
+import {
+  INVOICE_KEY,
+  INVOICE_NAMESPACE,
+  createOrderWithInvoiceId,
+} from "../invoice-number.server";
 
 // ——— Helpers ———
 
@@ -98,7 +103,7 @@ function parseDate(input: string): string {
   }
 
   // European format: DD.MM.YYYY or DD/MM/YYYY or DD-MM-YYYY
-  const match = input.match(/^(\d{1,2})[./\-](\d{1,2})[./\-](\d{4})$/);
+  const match = input.match(/^(\d{1,2})[./-](\d{1,2})[./-](\d{4})$/);
   if (match) {
     const [, day, month, year] = match;
     const d = new Date(`${year}-${month.padStart(2, "0")}-${day.padStart(2, "0")}T00:00:00Z`);
@@ -213,8 +218,8 @@ function buildOrderInput(
 
     metafields: [
       {
-        namespace: "pumpshot",
-        key: "invoice_id",
+        namespace: INVOICE_NAMESPACE,
+        key: INVOICE_KEY,
         value: invoiceId,
         type: "single_line_text_field",
       },
@@ -242,19 +247,6 @@ const SHOP_CURRENCY_QUERY = `#graphql
   }
 `;
 
-const EXISTING_ORDER_QUERY = `#graphql
-  query existingOrder($query: String!) {
-    orders(first: 1, query: $query) {
-      edges {
-        node {
-          id
-          name
-        }
-      }
-    }
-  }
-`;
-
 const ORDER_CREATE_MUTATION = `#graphql
   mutation orderCreate($order: OrderCreateOrderInput!) {
     orderCreate(order: $order) {
@@ -265,7 +257,9 @@ const ORDER_CREATE_MUTATION = `#graphql
           id
           firstName
           lastName
-          email
+          defaultEmailAddress {
+            emailAddress
+          }
         }
         metafield(namespace: "pumpshot", key: "invoice_id") {
           id
@@ -293,72 +287,63 @@ function jsonResponse(body: object, status = 200) {
 
 // ——— Action ———
 
+interface UserError {
+  field?: string[] | string | null;
+  message: string;
+}
+
 export async function action({ request }: ActionFunctionArgs) {
   const { admin } = await authenticate.admin(request);
-  const body = await request.json();
+  const body = await request.json().catch(() => null);
 
-  const { items, totals, data, invoice_id } = body as {
-    items: Item[];
-    totals: Total;
-    data: Data;
-    invoice_id: string;
+  // The invoice number is allocated here on the server; a client-supplied one is ignored.
+  const { items, totals, data } = (body ?? {}) as {
+    items?: Item[];
+    totals?: Total;
+    data?: Data;
   };
 
+  if (!Array.isArray(items) || items.length === 0 || !totals || !data) {
+    return jsonResponse(
+      {
+        success: false,
+        errors: [{ field: "items", message: "Mindestens eine Position ist erforderlich." }],
+      },
+      400,
+    );
+  }
+
   try {
-    // 1. Get shop currency
     const shopRes = await admin.graphql(SHOP_CURRENCY_QUERY);
     const shopResult = await shopRes.json();
     const shopCurrency: string =
       shopResult.data?.shop?.currencyCode ?? "EUR";
 
-    // 2. Check for duplicate order
-    const dupRes = await admin.graphql(EXISTING_ORDER_QUERY, {
-      variables: { query: `tag:invoice_id_${invoice_id}` },
-    });
-    const dupResult = await dupRes.json();
-    const existingOrder = dupResult.data?.orders?.edges?.[0]?.node;
-
-    if (existingOrder) {
-      return jsonResponse(
-        {
-          success: false,
-          errors: [
-            {
-              field: "invoice_id",
-              message: `Order already exists: ${existingOrder.name} (${existingOrder.id})`,
-            },
-          ],
-        },
-        409,
-      );
-    }
-
-    // 3. Create order
-    const orderInput = buildOrderInput(
-      items,
-      totals,
-      data,
-      invoice_id,
-      shopCurrency,
+    const { invoiceId, created, result } = await createOrderWithInvoiceId(
+      admin,
+      async (allocatedId) => {
+        const orderInput = buildOrderInput(items, totals, data, allocatedId, shopCurrency);
+        const response = await admin.graphql(ORDER_CREATE_MUTATION, {
+          variables: { order: orderInput },
+        });
+        const json = await response.json();
+        const userErrors: UserError[] = json.data?.orderCreate?.userErrors ?? [];
+        const order = json.data?.orderCreate?.order ?? null;
+        return {
+          created: userErrors.length === 0 && order !== null,
+          result: { order, userErrors },
+        };
+      },
     );
 
-    const response = await admin.graphql(ORDER_CREATE_MUTATION, {
-      variables: { order: orderInput },
-    });
-
-    const result = await response.json();
-
-    if (result.data?.orderCreate?.userErrors?.length > 0) {
-      return jsonResponse(
-        { success: false, errors: result.data.orderCreate.userErrors },
-        422,
-      );
+    if (!created) {
+      const errors = result.userErrors.length
+        ? result.userErrors
+        : [{ field: "general", message: "Shopify hat keine Bestellung angelegt." }];
+      return jsonResponse({ success: false, errors }, 422);
     }
 
-    return jsonResponse({
-      success: true,
-      order: result.data.orderCreate.order,
-    });
+    return jsonResponse({ success: true, invoiceId, order: result.order });
   } catch (err: unknown) {
     console.error("orderCreate failed:", err);
     const message = err instanceof Error ? err.message : "Unknown error";

@@ -4,8 +4,8 @@ import type {
 } from "react-router";
 import { authenticate } from "../shopify.server";
 import { boundary } from "@shopify/shopify-app-react-router/server";
-import { useState, Suspense, useMemo } from 'react';
-import { lazyWithFallback, SectionNotFound } from '../components/common/404';
+import { useState, Suspense } from "react";
+import { lazyWithFallback, SectionNotFound } from "../components/common/404";
 
 export const loader = async ({ request }: LoaderFunctionArgs) => {
   await authenticate.admin(request);
@@ -13,40 +13,66 @@ export const loader = async ({ request }: LoaderFunctionArgs) => {
   return null;
 };
 
+const TABS = [
+  {
+    label: "Rechnungsgenerator",
+    Component: lazyWithFallback(
+      () => import("../components/_index/InvoiceGenerator"),
+      () => <SectionNotFound tab="Rechnungsgenerator" />,
+    ),
+  },
+  {
+    label: "Kassenbuch",
+    Component: lazyWithFallback(
+      () => import("../components/_index/CashBook"),
+      () => <SectionNotFound tab="Kassenbuch" />,
+    ),
+  },
+] as const;
+
 export default function Index() {
-  const tabs = ['Rechnungsgenerator', 'Kassenbuch'];
-
   const [activeTabIndex, setActiveTabIndex] = useState(0);
-  const activeTab = tabs[activeTabIndex];
+  // Tabs stay mounted once opened (just hidden), so switching keeps unsaved form input.
+  const [openedTabs, setOpenedTabs] = useState<number[]>([0]);
 
-  const ActiveComponent = useMemo(() => {
-    const Fallback = () => <SectionNotFound tab={activeTab} />;
-
-    return lazyWithFallback(
-      () => import(`../components/_index/section-${activeTabIndex}.tsx`),
-      Fallback
-    );
-  }, [activeTab, activeTabIndex]);
+  const selectTab = (index: number) => {
+    setActiveTabIndex(index);
+    setOpenedTabs((prev) => (prev.includes(index) ? prev : [...prev, index]));
+  };
 
   return (
     <s-page heading="PUMPSHOT">
       <s-stack gap="base">
-        <s-stack direction="inline" gap="base">
-          {tabs.map((tab, index) => (
+        <s-stack direction="inline" gap="small-200">
+          {TABS.map((tab, index) => (
             <s-button
-              key={tab}
-              variant={tab === activeTab ? 'secondary' : 'tertiary'}
-              onClick={() => setActiveTabIndex(index)}
+              key={tab.label}
+              variant={index === activeTabIndex ? "secondary" : "tertiary"}
+              onClick={() => selectTab(index)}
             >
-              {tab}
+              {tab.label}
             </s-button>
           ))}
         </s-stack>
-        <s-section heading={activeTab}>
-          <Suspense fallback={<p>Loading {activeTab}...</p>}>
-            <ActiveComponent />
-          </Suspense>
-        </s-section>
+        {TABS.map(({ label, Component }, index) =>
+          openedTabs.includes(index) ? (
+            <div key={label} hidden={index !== activeTabIndex}>
+              <Suspense
+                fallback={
+                  <s-section>
+                    <s-box padding="large">
+                      <s-stack alignItems="center">
+                        <s-spinner accessibilityLabel={`${label} wird geladen`} />
+                      </s-stack>
+                    </s-box>
+                  </s-section>
+                }
+              >
+                <Component />
+              </Suspense>
+            </div>
+          ) : null,
+        )}
       </s-stack>
     </s-page>
   );

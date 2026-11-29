@@ -1,3 +1,16 @@
 .cache
 build
 node_modules
+.react-router
+.shopify
+# Secrets are passed at runtime with --env-file, never baked into the image.
+.env
+.env.*
+!.env.sample
+# Local session database
+prisma/dev.sqlite
+prisma/dev.sqlite-journal
+# Deployment tooling, not needed inside the image
+docker-compose.yml
+autoswitch.sh
+COMMANDS.md

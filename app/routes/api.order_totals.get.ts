@@ -1,10 +1,13 @@
 import { authenticate } from "../shopify.server";
 
+import { fiscalYear } from "../invoice-number.server";
+
 const NAMESPACE = "pumpshot";
-const KEY_YEAR = "manual_total_" + new Date().getFullYear().toString();
 
 export const loader = async ({ request }: { request: Request }) => {
   const { cors, admin } = await authenticate.admin(request);
+  // Computed per request so a long-running server picks up the new year.
+  const KEY_YEAR = "manual_total_" + fiscalYear().toString();
 
   const query_meta = `
     query GetInvoiceMetafield($namespace: String!, $key: String!) {
@@ -77,7 +80,8 @@ export const loader = async ({ request }: { request: Request }) => {
   const data = await response.json();
   const order_total = data?.data?.shopifyqlQuery?.tableData?.rows?.[0]?.total_sales;
 
-  const total = Number(order_total + metafield?.value).toFixed(2) + '€';
+  // Both values arrive as strings; add them as numbers (string + string concatenated them).
+  const total = ((Number(order_total) || 0) + (Number(metafield?.value) || 0)).toFixed(2) + '€';
 
   return cors(Response.json({ total }));
 };

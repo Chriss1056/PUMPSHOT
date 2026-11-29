@@ -1,22 +1,15 @@
+import { authenticate } from "../shopify.server";
+import { kassenbuchRequest, toKassenbuchRow } from "../kassenbuch.server";
+
 export const action = async ({ request }: { request: Request }) => {
+  await authenticate.admin(request);
+
   try {
-    const entry = await request.json();
-    const res = await fetch("https://scipnet.org/kassenbuch_api.php?action=add", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        date: entry.date,
-        beleg: entry.invoiceid,
-        descr: entry.description,
-        income: entry.input.toFixed(2),
-        expense: entry.output.toFixed(2),
-        payment: entry.type,
-        receipt: entry.invoice ? "Ja" : "Nein",
-      }),
-    });
-    const json = await res.json();
+    const entry = (await request.json()) as Partial<Entry>;
+    const json = await kassenbuchRequest("add", toKassenbuchRow(entry));
     return Response.json({ success: true, data: json });
   } catch (err) {
-    return Response.json({ success: false, error: String(err) });
+    console.error("[kassenbuch] add failed:", err);
+    return Response.json({ success: false, error: String(err) }, { status: 502 });
   }
 };

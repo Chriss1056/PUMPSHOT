@@ -1,31 +1,29 @@
-export const action = async () => {
+import { authenticate } from "../shopify.server";
+import { kassenbuchRequest, type KassenbuchRow } from "../kassenbuch.server";
+import { normalizePaymentType, recalcBalances } from "../lib/kassenbuch";
+
+export const action = async ({ request }: { request: Request }) => {
+  await authenticate.admin(request);
+
   try {
-    const res = await fetch("https://scipnet.org/kassenbuch_api.php?action=load");
-    const json = await res.json();
+    const rows = await kassenbuchRequest<KassenbuchRow[]>("load");
 
-    let balance = 0;
-    const chronological = [...json].sort((a: any, b: any) =>
-      new Date(a.date).getTime() - new Date(b.date).getTime()
-    );
-    const data = chronological.map((e: any) => {
-      const input = parseFloat(e.income);
-      const output = parseFloat(e.expense);
-      balance = parseFloat((balance + input - output).toFixed(2));
-      return {
-        id: e.id,
-        date: e.date,
-        invoiceid: e.beleg,
-        description: e.descr,
-        input,
-        output,
-        type: e.payment,
-        endbalance: balance,
-        invoice: e.receipt === "Ja",
-      };
-    });
+    const entries: Entry[] = (Array.isArray(rows) ? rows : []).map((row) => ({
+      id: row.id !== undefined && row.id !== null && String(row.id) !== "" ? Number(row.id) : undefined,
+      // The UI works with plain dates; strip a time part if the database returns DATETIME.
+      date: String(row.date ?? "").slice(0, 10),
+      invoiceid: row.beleg ?? "",
+      description: row.descr ?? "",
+      input: parseFloat(row.income) || 0,
+      output: parseFloat(row.expense) || 0,
+      type: normalizePaymentType(row.payment ?? ""),
+      endbalance: 0,
+      invoice: row.receipt === "Ja",
+    }));
 
-    return Response.json({ success: true, data: data.reverse() });
+    return Response.json({ success: true, data: recalcBalances(entries) });
   } catch (err) {
-    return Response.json({ success: false, data: [] });
+    console.error("[kassenbuch] load failed:", err);
+    return Response.json({ success: false, data: [], error: String(err) }, { status: 502 });
   }
 };

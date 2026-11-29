@@ -1,134 +1,189 @@
 #!/bin/bash
-
 # ============================================
-# Pumpshot Docker Update Script
+# PUMPSHOT update script (Docker Compose)
+#
+#   ./autoswitch.sh          asks for the new version number
+#   ./autoswitch.sh 1.4      non-interactive version number (still asks to confirm)
+#   ./autoswitch.sh --rollback   switch back to the previously running version
+#
+# Steps: git pull → build pumpshot:v<version> → health-check it on a test port →
+# switch with docker compose → automatic rollback if the new version isn't healthy →
+# remove old images (keeps the last KEEP_VERSIONS).
 # ============================================
 
-set -e  # Exit on any error
+set -euo pipefail
 
-# --- Configuration ---
-CONTAINER_NAME="pumpshot"
-PROJECT_DIR="PUMPSHOT"
-PORT="3000"
-TEMP_CONTAINER_NAME="${CONTAINER_NAME}_new"
+IMAGE="pumpshot"
+CHECK_CONTAINER="pumpshot-check"
+CHECK_PORT="3001"
+DATA_VOLUME="pumpshot-data"
+KEEP_VERSIONS=3
+HEALTH_TIMEOUT=180
 
-# --- Get version info from user ---
-read -p "Enter the OLD version number to remove (e.g. 1.0): " OLD_VERSION
-read -p "Enter the NEW version number to build (e.g. 1.1): " NEW_VERSION
+info() { echo ""; echo ">>> $*"; }
+fail() { echo ""; echo "❌ $*" >&2; exit 1; }
 
-# Confirm before proceeding
-echo ""
-echo "=== Summary ==="
-echo "Old image to remove: ${CONTAINER_NAME}:v${OLD_VERSION}"
-echo "New image to build:  ${CONTAINER_NAME}:v${NEW_VERSION}"
-echo "================"
-read -p "Proceed? (y/n): " CONFIRM
+image_exists() { docker image inspect "$1" >/dev/null 2>&1; }
 
-if [[ "$CONFIRM" != "y" && "$CONFIRM" != "Y" ]]; then
-    echo "Aborted."
+# Waits until a container reports "healthy" (HEALTHCHECK in the Dockerfile).
+wait_for_healthy() {
+  local name="$1" waited=0 status
+  while (( waited < HEALTH_TIMEOUT )); do
+    status="$(docker inspect --format '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' "$name" 2>/dev/null || echo missing)"
+    case "$status" in
+      healthy) return 0 ;;
+      unhealthy|exited|dead|missing) return 1 ;;
+    esac
+    sleep 5
+    waited=$((waited + 5))
+  done
+  return 1
+}
+
+compose_up() {
+  # --wait returns once the container is healthy (or fails if it becomes unhealthy).
+  local args=(up -d --force-recreate --wait) help
+  help="$(docker compose up --help 2>/dev/null || true)"
+  if [[ "$help" == *"--wait-timeout"* ]]; then
+    args+=(--wait-timeout "$HEALTH_TIMEOUT")
+  fi
+  docker compose "${args[@]}"
+}
+
+# One-time migration: the old setup started "pumpshot" with plain `docker run`.
+# Compose can't take over a container it didn't create, so remove it right before switching.
+remove_legacy_container() {
+  if docker container inspect pumpshot >/dev/null 2>&1; then
+    local project
+    project="$(docker container inspect --format '{{ index .Config.Labels "com.docker.compose.project" }}' pumpshot 2>/dev/null || true)"
+    if [[ "$project" != "pumpshot" ]]; then
+      info "Removing the old container (started without Docker Compose)..."
+      docker rm -f pumpshot >/dev/null
+    fi
+  fi
+}
+
+current_version() {
+  docker image inspect --format '{{ index .Config.Labels "pumpshot.version" }}' "$IMAGE:current" 2>/dev/null || true
+}
+
+rollback() {
+  image_exists "$IMAGE:previous" || fail "No previous version available to roll back to."
+  info "Rolling back to the previous version..."
+  docker tag "$IMAGE:previous" "$IMAGE:current"
+  compose_up || fail "Rollback failed as well. Check 'docker compose logs'."
+  echo "↩️  Running the previous version again ($(current_version))."
+}
+
+cleanup_images() {
+  info "Removing old images (keeping the last $KEEP_VERSIONS versions)..."
+  local keep_ids
+  keep_ids="$(docker image inspect --format '{{.Id}}' "$IMAGE:current" "$IMAGE:previous" 2>/dev/null || true)"
+  # Newest first; skip the newest KEEP_VERSIONS and anything current/previous still uses.
+  local old_tags
+  old_tags="$(docker image ls "$IMAGE" --format '{{.Tag}} {{.ID}}' | { grep '^v' || true; } | tail -n +$((KEEP_VERSIONS + 1)))"
+  while read -r tag id; do
+    [[ -n "${tag:-}" ]] || continue
+    if [[ "$keep_ids" != *"$id"* ]]; then
+      if docker image rm "$IMAGE:$tag" >/dev/null 2>&1; then
+        echo "   removed $IMAGE:$tag"
+      fi
+    fi
+  done <<<"$old_tags"
+  docker image prune -f >/dev/null || true
+  docker builder prune -f >/dev/null || true
+}
+
+main() {
+  # Run from the project folder (works both inside it and from its parent folder).
+  local script_dir
+  script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  if [[ -f "$script_dir/docker-compose.yml" ]]; then
+    cd "$script_dir"
+  elif [[ -f "$script_dir/PUMPSHOT/docker-compose.yml" ]]; then
+    cd "$script_dir/PUMPSHOT"
+  elif [[ -f "./PUMPSHOT/docker-compose.yml" ]]; then
+    cd ./PUMPSHOT
+  else
+    fail "docker-compose.yml not found. Run this script inside the PUMPSHOT folder."
+  fi
+
+  docker compose version >/dev/null 2>&1 || fail "Docker Compose v2 ('docker compose') is required."
+  [[ -f .env ]] || fail "No .env file found in $(pwd). Create it before deploying."
+
+  if [[ "${1:-}" == "--rollback" ]]; then
+    remove_legacy_container
+    rollback
+    docker compose ps
     exit 0
-fi
+  fi
 
-# --- Navigate to project directory ---
-echo ""
-echo ">>> Navigating to ${PROJECT_DIR}/..."
-cd "${PROJECT_DIR}/"
+  local running version
+  running="$(current_version)"
+  echo "Currently running: ${running:-unknown}"
 
-# --- Check for .env file ---
-echo ">>> Checking for .env file..."
-if [[ ! -f ".env" ]]; then
-    echo ""
-    echo "❌ ERROR: No .env file found in $(pwd)"
-    echo "Please create a .env file before running this script."
-    exit 1
-fi
-echo "✅ .env file found."
+  version="${1:-}"
+  if [[ -z "$version" ]]; then
+    read -rp "Enter the NEW version number to build (e.g. 1.1): " version
+  fi
+  version="${version#v}"
+  [[ "$version" =~ ^[0-9A-Za-z._-]+$ ]] || fail "Invalid version number: '$version'"
 
-# --- Pull latest code ---
-echo ""
-echo ">>> Fetching latest changes from remote..."
-git fetch
+  echo ""
+  echo "=== Summary ==="
+  echo "Running version: ${running:-unknown}"
+  echo "New version:     v$version (image $IMAGE:v$version)"
+  echo "==============="
+  read -rp "Proceed? (y/n): " confirm
+  [[ "$confirm" == "y" || "$confirm" == "Y" ]] || { echo "Aborted."; exit 0; }
 
-echo ""
-echo ">>> Pulling latest changes..."
-git pull
+  info "Pulling latest changes..."
+  git fetch
+  git pull --ff-only
 
-# --- Verify .env still exists after pull ---
-if [[ ! -f ".env" ]]; then
-    echo ""
-    echo "❌ ERROR: .env file missing after git pull!"
-    exit 1
-fi
+  info "Building $IMAGE:v$version..."
+  docker build -t "$IMAGE:v$version" --label "pumpshot.version=v$version" .
 
-# --- Build the new image ---
-echo ""
-echo ">>> Building new image '${CONTAINER_NAME}:v${NEW_VERSION}'..."
-docker build -t "${CONTAINER_NAME}:v${NEW_VERSION}" .
-
-# --- Start new container on a temporary port to verify it works ---
-echo ""
-echo ">>> Starting new container for health check..."
-docker run \
-    --name="${TEMP_CONTAINER_NAME}" \
+  info "Health-checking the new version on port $CHECK_PORT (live version keeps running)..."
+  docker rm -f "$CHECK_CONTAINER" >/dev/null 2>&1 || true
+  docker run -d --name "$CHECK_CONTAINER" \
     --env-file .env \
-    -p "3001:${PORT}" \
-    -d "${CONTAINER_NAME}:v${NEW_VERSION}"
+    -v "$DATA_VOLUME:/app/data" \
+    -p "$CHECK_PORT:3000" \
+    --health-interval=5s \
+    "$IMAGE:v$version" >/dev/null
+  if ! wait_for_healthy "$CHECK_CONTAINER"; then
+    echo ">>> Logs of the failed check container:"
+    docker logs --tail 80 "$CHECK_CONTAINER" || true
+    docker rm -f "$CHECK_CONTAINER" >/dev/null 2>&1 || true
+    fail "v$version did not become healthy. Nothing was switched; ${running:-the old version} is still running."
+  fi
+  docker rm -f "$CHECK_CONTAINER" >/dev/null
+  echo "✅ v$version is healthy."
 
-echo ">>> Waiting for new container to stabilize..."
-sleep 5
+  info "Switching to v$version..."
+  if image_exists "$IMAGE:current"; then
+    docker tag "$IMAGE:current" "$IMAGE:previous"
+  fi
+  docker tag "$IMAGE:v$version" "$IMAGE:current"
+  remove_legacy_container
+  if ! compose_up; then
+    docker compose logs --tail 80 || true
+    rollback
+    fail "v$version failed after the switch and was rolled back."
+  fi
+  echo "✅ Now running v$version."
 
-# --- Verify new container is running ---
-if ! docker ps --format '{{.Names}}' | grep -q "^${TEMP_CONTAINER_NAME}$"; then
-    echo ""
-    echo "❌ ERROR: New container failed to start!"
-    echo ">>> Logs from failed container:"
-    docker logs "${TEMP_CONTAINER_NAME}"
-    docker container remove -f "${TEMP_CONTAINER_NAME}" || true
-    echo ""
-    echo "Old container is still running. No changes were made."
-    exit 1
-fi
-echo "✅ New container is healthy."
+  cleanup_images
 
-# ============================================
-# QUICK SWITCH - minimize downtime
-# ============================================
-echo ""
-echo ">>> Performing quick switch..."
+  echo ""
+  echo "============================================"
+  echo "✅ Update complete: v$version is live."
+  echo "   Roll back with: ./autoswitch.sh --rollback"
+  echo "============================================"
+  docker compose ps
+}
 
-# Stop and remove the old container
-docker stop "${CONTAINER_NAME}" || echo "Old container was not running."
-docker container remove "${CONTAINER_NAME}" || echo "Old container did not exist."
-
-# Stop the temp container and remove it
-docker stop "${TEMP_CONTAINER_NAME}"
-docker container remove "${TEMP_CONTAINER_NAME}"
-
-# Immediately start the final container on the correct port
-docker run \
-    --name="${CONTAINER_NAME}" \
-    --restart unless-stopped \
-    --env-file .env \
-    -p "${PORT}:${PORT}" \
-    -d "${CONTAINER_NAME}:v${NEW_VERSION}"
-
-echo "✅ Switch complete. Downtime was only a few seconds."
-
-# ============================================
-# CLEANUP
-# ============================================
-echo ""
-echo ">>> Removing old image '${CONTAINER_NAME}:v${OLD_VERSION}'..."
-docker image remove "${CONTAINER_NAME}:v${OLD_VERSION}" || echo "Old image did not exist."
-
-echo ""
-echo ">>> Pruning Docker builder cache..."
-docker builder prune -f
-
-# --- Done ---
-echo ""
-echo "============================================"
-echo "✅ Update complete!"
-echo "Container '${CONTAINER_NAME}' is now running with image v${NEW_VERSION}"
-echo "============================================"
-docker ps | grep "${CONTAINER_NAME}"
+# Everything runs inside main(), so `git pull` updating this file mid-run can't break it.
+main "$@"
+exit $?

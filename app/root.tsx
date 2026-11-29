@@ -4,9 +4,13 @@ import { boundary } from "@shopify/shopify-app-react-router/server";
 import { AppProvider } from "@shopify/shopify-app-react-router/react";
 
 import { authenticate } from "./shopify.server";
+import { POLARIS_URL } from "./lib/polaris";
 
 export const loader = async ({ request }: LoaderFunctionArgs) => {
-  await authenticate.admin(request);
+  // The login page must not call authenticate.admin(): the library rejects that with a 500.
+  if (!new URL(request.url).pathname.startsWith("/auth/login")) {
+    await authenticate.admin(request);
+  }
 
   // eslint-disable-next-line no-undef
   return { apiKey: process.env.SHOPIFY_API_KEY || "" };
@@ -29,9 +33,11 @@ export default function App() {
         <Links />
       </head>
       <body>
-        <AppProvider embedded apiKey={apiKey}>
+        <AppProvider apiKey={apiKey} polarisUrl={POLARIS_URL}>
           <s-app-nav>
-            <s-link href="/" rel="home">Home</s-link>
+            {/* rel="home" is required by App Bridge's s-app-nav but missing from the
+                s-link typings in @shopify/polaris-types, hence the spread. */}
+            <s-link href="/" {...{ rel: "home" }}>Home</s-link>
           </s-app-nav>
           <Outlet />
         </AppProvider>

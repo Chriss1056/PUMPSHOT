@@ -8,9 +8,11 @@ generator client {
 // Note that some adapters may set a maximum length for the String type by default, please ensure your strings are long
 // enough when changing adapters.
 // See https://www.prisma.io/docs/orm/reference/prisma-schema-reference#string for more information
+// DATABASE_URL comes from .env locally (file:dev.sqlite → prisma/dev.sqlite) and from the
+// Dockerfile in production (file:/app/data/sessions.sqlite, on a persistent volume).
 datasource db {
   provider = "sqlite"
-  url      = "file:dev.sqlite"
+  url      = env("DATABASE_URL")
 }
 
 model Session {
@@ -29,4 +31,7 @@ model Session {
   locale        String?
   collaborator  Boolean?  @default(false)
   emailVerified Boolean?  @default(false)
+  // Required by @shopify/shopify-app-session-storage-prisma 11.x (expiring offline tokens)
+  refreshToken        String?
+  refreshTokenExpires DateTime?
 }
