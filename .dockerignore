@@ -14,3 +14,8 @@ prisma/dev.sqlite-journal
 docker-compose.yml
 autoswitch.sh
 COMMANDS.md
+deploy
+.github
+tests
+.autoswitch-skip
+.autoswitch.lock

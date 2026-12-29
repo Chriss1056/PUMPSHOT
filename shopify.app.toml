@@ -30,6 +30,11 @@ scopes = "read_all_orders,read_customers,read_orders,read_reports,write_orders"
 [auth]
 redirect_urls = [ "https://pumpshot.shopify.scipnet.org/api/auth" ]
 
+# Servers the app's browser code talks to (the order block fetches from the app backend).
+# Optional for admin-only apps, recommended by Shopify. Keep in sync with application_url.
+[network_access]
+allowed_sources = [ "https://pumpshot.shopify.scipnet.org" ]
+
 [extensions.order-details-block]
 type = "ui_extension"
 target = "admin.order-details.block.render"

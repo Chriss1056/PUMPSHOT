@@ -1,0 +1,103 @@
+# Checks the app on every push to master, on pull requests, once a week, and for every
+# release tag (called by release.yml). Needs no secrets: Shopify is mocked in the tests.
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  schedule:
+    # Weekly, Sunday 00:00 UTC: catches new npm advisories and breakage from Node or
+    # runner updates in weeks without commits. (GitHub turns schedules off after 60 days
+    # without commits in a public repo; Actions tab → CI → "Enable workflow".)
+    - cron: "0 0 * * 0"
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  app:
+    name: Typecheck, lint, tests, build
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22 # same major as the Dockerfile (node:22-alpine)
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Generate Prisma client
+        run: npx prisma generate
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Lint
+        run: npm run lint
+
+      - name: Tests
+        run: npm test
+
+      - name: Typecheck the order block
+        run: npx tsc --noEmit -p extensions/order-details-block
+
+      - name: Build
+        run: npm run build
+
+      - name: Audit production dependencies (report only)
+        run: |
+          if ! npm audit --omit=dev --audit-level=high; then
+            echo "::warning title=npm audit::Production dependencies have high or critical advisories, see this step's log."
+          fi
+
+      - name: Keep the invoice PDFs from the tests
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: test-invoices
+          path: tests/.out/*.pdf
+          if-no-files-found: ignore
+          retention-days: 14
+
+  docker:
+    name: Docker image builds and gets healthy
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Check deploy scripts and docker-compose.yml
+        run: |
+          bash -n autoswitch.sh
+          bash -n deploy/install-timer.sh
+          touch .env # compose needs the file to exist; the server has the real one
+          docker compose config --quiet
+
+      - name: Build the image
+        run: docker build --tag pumpshot:ci --label pumpshot.version=ci .
+
+      - name: Start it like autoswitch.sh's health check does
+        run: |
+          docker volume create pumpshot-ci-data >/dev/null
+          docker run -d --name pumpshot-ci \
+            -e SHOPIFY_API_KEY=ci -e SHOPIFY_API_SECRET=ci \
+            -e SHOPIFY_APP_URL=https://example.com -e SCOPES=read_orders \
+            -v pumpshot-ci-data:/app/data \
+            --health-interval=5s \
+            pumpshot:ci >/dev/null
+          for _ in $(seq 1 36); do
+            status="$(docker inspect --format '{{.State.Health.Status}}' pumpshot-ci)"
+            echo "health: $status"
+            if [ "$status" = healthy ]; then exit 0; fi
+            if [ "$status" = unhealthy ]; then break; fi
+            sleep 5
+          done
+          docker logs --tail 80 pumpshot-ci
+          exit 1

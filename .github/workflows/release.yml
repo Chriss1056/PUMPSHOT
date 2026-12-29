@@ -1,0 +1,104 @@
+# Release = push a tag such as v1.5 (or 1.5) on a commit that is on master:
+#   1. CI runs on the tag.
+#   2. If it passes, the production branch is moved to the tag.
+#   3. The server installs it at its next weekly deploy (Sunday 00:10 UTC), or right away
+#      with ./autoswitch.sh --production. The tag (without "v") is the version.
+name: Release
+
+on:
+  push:
+    tags:
+      - "v[0-9]*"
+      - "[0-9]*"
+
+permissions:
+  contents: read
+
+# Two tags pushed together are promoted one after the other.
+concurrency:
+  group: release-production
+  cancel-in-progress: false
+
+jobs:
+  ci:
+    uses: ./.github/workflows/ci.yml
+
+  promote:
+    name: Move production to ${{ github.ref_name }}
+    needs: ci
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write # push the production branch
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Move production to the tag
+        env:
+          TAG: ${{ github.ref_name }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          release_versions_at() {
+            git tag --points-at "$1" | { grep -E '^v?[0-9][0-9A-Za-z._-]*$' || true; } | sed 's/^v//' | sort -V
+          }
+
+          version="${TAG#v}"
+          if ! [[ "$version" =~ ^[0-9][0-9A-Za-z._-]*$ ]]; then
+            echo "::error::'$TAG' is not a release tag. Use e.g. v1.5."
+            exit 1
+          fi
+          commit="$(git rev-parse "refs/tags/$TAG^{commit}")"
+          if ! git merge-base --is-ancestor "$commit" "origin/$DEFAULT_BRANCH"; then
+            echo "::error::$TAG is not on $DEFAULT_BRANCH. Merge the changes into $DEFAULT_BRANCH first, then tag that commit."
+            exit 1
+          fi
+
+          old="$(git rev-parse --verify --quiet 'refs/remotes/origin/production^{commit}' || true)"
+          current=""
+          if [[ -n "$old" ]]; then
+            current="$(release_versions_at "$old" | tail -n 1)"
+          fi
+          if [[ "$old" == "$commit" ]]; then
+            echo "production is already at $TAG."
+            exit 0
+          fi
+          if [[ -n "$current" ]]; then
+            newest="$(printf '%s\n%s\n' "$current" "$version" | sort -V | tail -n 1)"
+            if [[ "$version" == "$current" || "$newest" != "$version" ]]; then
+              echo "::error::$TAG is not newer than production (v$current), so production stays where it is. To go back to an older version, run ./autoswitch.sh --rollback on the server."
+              exit 1
+            fi
+          fi
+
+          # Changes that only take effect after a Shopify release (shopify app deploy).
+          shopify_changes=""
+          if [[ -n "$old" ]]; then
+            shopify_changes="$(git diff --name-only "$old" "$commit" -- shopify.app.toml extensions/ || true)"
+          fi
+
+          git push origin "$commit:refs/heads/production" --force-with-lease="refs/heads/production:$old"
+
+          {
+            echo "### production → $TAG"
+            echo ""
+            echo "Commit \`${commit:0:9}\`, previously ${current:+v}${current:-nothing}."
+            echo "The server installs it at the next weekly deploy (Sunday 00:10 UTC), or right away with \`./autoswitch.sh --production\`."
+            if [[ -n "$shopify_changes" ]]; then
+              echo ""
+              echo "**Shopify release needed:** this version changes the app config or the order block:"
+              echo ""
+              echo "$shopify_changes" | sed 's/^/- `/; s/$/`/'
+              echo ""
+              echo "Release it with \`npx shopify app deploy --config shopify.app.toml --version \"<version name>\"\`."
+            elif [[ -z "$old" ]]; then
+              echo ""
+              echo "First release through this workflow: if \`shopify.app.toml\` or \`extensions/\` changed since your last \`shopify app deploy\`, run it as well."
+            fi
+          } >>"$GITHUB_STEP_SUMMARY"
+          if [[ -n "$shopify_changes" ]]; then
+            echo "::warning title=Shopify release needed::$TAG changes shopify.app.toml or extensions/. Run shopify app deploy (see the run summary)."
+          fi
+          echo "production → $TAG (${commit:0:9})"

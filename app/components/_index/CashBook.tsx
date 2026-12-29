@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import type { CallbackEvent } from "@shopify/polaris-types";
 import { jsPDF } from "jspdf";
 import { autoTable, type RowInput } from "jspdf-autotable";
@@ -7,6 +7,7 @@ import { formatAmount, formatEuro, isoToAt, todayIso } from "../../lib/format";
 
 const EDIT_MODAL_ID = "kassenbuch-edit";
 const DELETE_MODAL_ID = "kassenbuch-delete-confirm";
+const RELOAD_TOOLTIP_ID = "kassenbuch-reload-tooltip";
 const PAGE_SIZES = [10, 20, 50, 100];
 const TWO_COLUMNS = "@container (inline-size > 480px) 1fr 1fr, 1fr";
 
@@ -71,33 +72,41 @@ export default function CashBook() {
   const [pageSize, setPageSize] = useState(PAGE_SIZES[0]);
   const [range, setRange] = useState<MonthRange>({ from: null, to: null });
   const [error, setError] = useState<string | null>(null);
-  const [showReleaseNotice, setShowReleaseNotice] = useState(true);
   const [editing, setEditing] = useState<Entry | null>(null);
   const [draft, setDraft] = useState<Draft>(emptyDraft);
   const [draftError, setDraftError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [pendingDelete, setPendingDelete] = useState<Entry | null>(null);
+  const [reloading, setReloading] = useState(false);
+  const [loadedAt, setLoadedAt] = useState<Date | null>(null);
+
+  // Loads all entries. If that fails, the entries already shown stay as they are.
+  const loadEntries = useCallback(async () => {
+    try {
+      const res = await fetch("api/kassenbuch/load", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+      });
+      const json = await res.json();
+      if (!res.ok || !json?.success) throw new Error(`load failed (HTTP ${res.status})`);
+      setData(json.data || []);
+      setLoadedAt(new Date());
+    } catch (err) {
+      console.error("Failed to fetch data:", err);
+      setError("Kassenbuch konnte nicht geladen werden.");
+    }
+  }, []);
 
   useEffect(() => {
-    (async () => {
-      try {
-        const res = await fetch("api/kassenbuch/load", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-        });
-        const json = await res.json();
-        if (!res.ok || !json?.success) {
-          setError("Kassenbuch konnte nicht geladen werden.");
-        }
-        setData(json?.data || []);
-      } catch (err) {
-        console.error("Failed to fetch data:", err);
-        setError("Kassenbuch konnte nicht geladen werden.");
-      } finally {
-        setLoading(false);
-      }
-    })();
-  }, []);
+    void loadEntries().finally(() => setLoading(false));
+  }, [loadEntries]);
+
+  const reload = async () => {
+    setReloading(true);
+    setError(null);
+    await loadEntries();
+    setReloading(false);
+  };
 
   // ── Derived data ──
 
@@ -347,11 +356,6 @@ export default function CashBook() {
 
   return (
     <s-stack gap="base">
-      {showReleaseNotice && (
-        <s-banner heading="Release Candidate" tone="info" dismissible onDismiss={() => setShowReleaseNotice(false)}>
-          Das Kassenbuch ist ein Release Candidate und für den Einsatz freigegeben. Bitte Auffälligkeiten melden. Änderungen werden sofort im Kassenbuch gespeichert.
-        </s-banner>
-      )}
       {error && (
         <s-banner heading="Fehler" tone="critical" dismissible onDismiss={() => setError(null)}>
           {error}
@@ -380,6 +384,24 @@ export default function CashBook() {
           PDF exportieren
         </s-button>
         <s-stack gap="base">
+          <s-stack direction="inline" justifyContent="space-between" alignItems="center" gap="small-200">
+            <s-text color="subdued">Änderungen werden sofort im Kassenbuch gespeichert.</s-text>
+            <s-stack direction="inline" alignItems="center" gap="small-200">
+              {loadedAt && (
+                <s-text color="subdued">
+                  Stand: {loadedAt.toLocaleTimeString("de-AT", { hour: "2-digit", minute: "2-digit" })} Uhr
+                </s-text>
+              )}
+              <s-button
+                variant="tertiary"
+                icon="refresh"
+                accessibilityLabel="Kassenbuch neu laden"
+                interestFor={RELOAD_TOOLTIP_ID}
+                loading={reloading}
+                onClick={reload}
+              />
+            </s-stack>
+          </s-stack>
           <s-table
             paginate={totalPages > 1}
             hasPreviousPage={currentPage > 1}
@@ -580,6 +602,10 @@ export default function CashBook() {
           Abbrechen
         </s-button>
       </s-modal>
+
+      {/* Tooltip of the reload button. It must not sit in the button's row: when shown it takes
+          up space there, pushes the button away from the mouse and flickers. */}
+      <s-tooltip id={RELOAD_TOOLTIP_ID}>Neu laden</s-tooltip>
     </s-stack>
   );
 }

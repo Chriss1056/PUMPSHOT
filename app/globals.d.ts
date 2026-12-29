@@ -59,12 +59,18 @@ interface Item {
   inputMode: string;
 }
 
+/** VAT of one tax rate on an invoice (rate in percent). */
+interface TaxRateTotal {
+  rate: number;
+  tax: number;
+}
+
 interface Total {
   totalNet: number;
-  discount: number;
-  with20: number;
-  with0: number;
+  totalTax: number;
   totalGross: number;
+  /** One entry per tax rate used, highest rate first. */
+  byRate: TaxRateTotal[];
 }
 
 interface Data {

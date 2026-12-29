@@ -3,6 +3,7 @@ import { autoTable } from "jspdf-autotable";
 import QRCode from "qrcode";
 import { COMPANY, PDF_FOOTER_LINES } from "./company";
 import { formatAmount, formatEuro } from "./format";
+import { formatRate } from "./invoice-math";
 
 /**
  * Invoice PDF layout, shared by the manual generator (browser) and the automatic
@@ -171,8 +172,9 @@ export async function buildInvoicePdf(input: InvoicePdfInput): Promise<jsPDF> {
   });
 
   // ── Totals box, tax note and hint (moved to a new page if they don't fit) ──
-  const showDiscount = totals.discount > 0.005;
-  const taxZero = Math.abs(totals.with20 + totals.with0) < 0.005;
+  // Line totals already include discounts, so the box is: net + VAT per rate = gross.
+  const taxRows = totals.byRate.length > 0 ? totals.byRate : [{ rate: 0, tax: 0 }];
+  const taxZero = Math.abs(totals.totalTax) < 0.005;
   const showTaxNote = (data.customerUID || "").trim().length > 0 && taxZero;
   const note = (data.hint || "").trim();
 
@@ -181,7 +183,7 @@ export async function buildInvoicePdf(input: InvoicePdfInput): Promise<jsPDF> {
   const noteLines: string[] = note ? doc.splitTextToSize(note, 480) : [];
 
   const boxW = 240;
-  const boxH = 85 + (showDiscount ? 16 : 0);
+  const boxH = 53 + 16 * taxRows.length;
   const boxX = width - boxW - MARGIN_X;
   const blockHeight = boxH + (note ? 46 + noteLines.length * LINE_HEIGHT : 20);
 
@@ -201,14 +203,10 @@ export async function buildInvoicePdf(input: InvoicePdfInput): Promise<jsPDF> {
   };
 
   row("Gesamtbetrag netto", formatEuro(totals.totalNet));
-  ty += 16;
-  if (showDiscount) {
-    row("Bestellrabatt", `- ${formatEuro(totals.discount)}`);
+  for (const { rate, tax } of taxRows) {
     ty += 16;
+    row(`zzgl. Umsatzsteuer ${formatRate(rate)}%`, formatEuro(tax));
   }
-  row("zzgl. Umsatzsteuer 20%", formatEuro(totals.with20));
-  ty += 16;
-  row("zzgl. Umsatzsteuer 0%", formatEuro(totals.with0));
   ty += 20;
 
   doc.setFont("helvetica", "bold");

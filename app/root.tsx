@@ -29,6 +29,12 @@ export default function App() {
           rel="stylesheet"
           href="https://cdn.shopify.com/static/fonts/inter/v4/styles.css"
         />
+        {/* Always keep room for the scrollbar, so switching between short and long tabs
+            doesn't shift the page sideways. Browsers without scrollbar-gutter always show it. */}
+        <style>
+          {"html { scrollbar-gutter: stable; }" +
+            " @supports not (scrollbar-gutter: stable) { html { overflow-y: scroll; } }"}
+        </style>
         <Meta />
         <Links />
       </head>

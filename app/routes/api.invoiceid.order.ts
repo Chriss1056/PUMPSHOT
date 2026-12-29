@@ -1,3 +1,8 @@
+/**
+ * Invoice number of an order, for order block versions released before the block read it from
+ * Shopify directly. Kept so older block versions keep working until the new one is released;
+ * can be removed after that.
+ */
 import { authenticate } from "../shopify.server";
 import { getOrderInvoiceId } from "../invoice-number.server";
 

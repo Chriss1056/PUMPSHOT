@@ -1,23 +1,36 @@
 // Preact entry point for Admin UI extensions (API 2026-10): registers the s-* components.
 import '@shopify/ui-extensions/preact';
 import {render} from 'preact';
-import {useEffect, useState} from 'preact/hooks';
+import {useCallback, useEffect, useState} from 'preact/hooks';
 
 interface OrderQueryResponse {
   order: {
     name: string;
     sourceName: string | null;
+    invoiceNumber: {value: string} | null;
   } | null;
 }
 
+// The invoice number is read straight from the order (Direct API), not through the app server.
 const ORDER_QUERY = `#graphql
   query OrderInvoiceBlock($orderId: ID!) {
     order(id: $orderId) {
       name
       sourceName
+      invoiceNumber: metafield(namespace: "pumpshot", key: "invoice_id") {
+        value
+      }
     }
   }
 `;
+
+/**
+ * Shopify gives blocks no signal when the order page is saved, so a number edited in the
+ * order's metafields is picked up by re-reading it regularly while the page is open.
+ */
+const REFRESH_EVERY_MS = 15_000;
+/** A forgotten browser tab shouldn't keep polling for days. */
+const REFRESH_FOR_MS = 30 * 60_000;
 
 export default async () => {
   render(<Extension />, document.body);
@@ -34,35 +47,36 @@ function Extension() {
   const [invoiceId, setInvoiceId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
-  useEffect(() => {
-    // Both requests are independent: a failure of one must not hide the other's result
-    // or block the download (the PDF route assigns a missing number itself).
-    const loadOrder = query<OrderQueryResponse, {orderId: string}>(ORDER_QUERY, {variables: {orderId}})
-      .then((result) => {
-        setOrderName(result?.data?.order?.name ?? '');
-        setIsPos(result?.data?.order?.sourceName === 'pos');
-      })
-      .catch((err) => console.error('Failed to load order:', err));
-
-    const loadInvoiceId = fetch('api/invoiceid/order', {
-      method: 'POST',
-      headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({order_id: orderId}),
-    })
-      .then(async (res) => {
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        const invoiceData = await res.json();
-        setInvoiceId(invoiceData?.metafield?.value ?? null);
-      })
-      .catch((err) => {
-        console.error('Failed to load invoice id:', err);
-        setError('Die Rechnungsnummer konnte nicht geladen werden. Der Download ist trotzdem möglich.');
+  const load = useCallback(async () => {
+    try {
+      const result = await query<OrderQueryResponse, {orderId: string}>(ORDER_QUERY, {
+        variables: {orderId},
       });
+      const order = result?.data?.order;
+      if (!order) throw new Error('order not found');
+      setOrderName(order.name ?? '');
+      setIsPos(order.sourceName === 'pos');
+      setInvoiceId(order.invoiceNumber?.value?.trim() || null);
+      setError(null);
+    } catch (err) {
+      console.error('Failed to load the invoice number:', err);
+      // The download still works: the PDF route reads (or assigns) the number itself.
+      setError('Die Rechnungsnummer konnte nicht geladen werden. Der Download ist trotzdem möglich.');
+    }
+  }, [orderId, query]);
 
-    Promise.all([loadOrder, loadInvoiceId]).finally(() => setLoading(false));
-    // Run once on mount.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  useEffect(() => {
+    void load().finally(() => setLoading(false));
+    const started = Date.now();
+    const timer = setInterval(() => {
+      if (Date.now() - started > REFRESH_FOR_MS) {
+        clearInterval(timer);
+        return;
+      }
+      void load();
+    }, REFRESH_EVERY_MS);
+    return () => clearInterval(timer);
+  }, [load]);
 
   const openInvoice = () => {
     setOpening(true);

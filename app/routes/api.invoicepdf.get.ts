@@ -11,15 +11,12 @@ import {
 } from "../invoice-number.server";
 import { buildInvoicePdf, type PdfImage } from "../lib/invoice-pdf";
 import { COMPANY, COMPANY_ADDRESS } from "../lib/company";
-import { buildHint, formatInvoiceDate, type PaymentType } from "../lib/invoice-hints";
+import { PAYMENT_TYPES, buildHint, formatInvoiceDate, type PaymentType } from "../lib/invoice-hints";
+import { normalizeRate, round2 } from "../lib/invoice-math";
 
 const EXTENSION_ORIGIN = "https://extensions.shopifycdn.com";
 
 let cachedLogo: PdfImage | null = null;
-
-export const loader = async () => {
-  return Response.json({}, { headers: { "Access-Control-Allow-Origin": EXTENSION_ORIGIN } });
-};
 
 async function getLogo(): Promise<PdfImage | null> {
   if (cachedLogo) return cachedLogo;
@@ -66,10 +63,13 @@ interface Address {
 
 interface InvoiceOrder {
   id: string;
+  name: string;
+  processedAt: string | null;
   sourceName: string | null;
   email: string | null;
   taxesIncluded: boolean;
   displayFinancialStatus: string | null;
+  customAttributes: { key: string; value: string | null }[];
   metafield: { value: string } | null;
   customer: {
     id: string;
@@ -96,9 +96,10 @@ interface InvoiceOrder {
       taxLines: TaxLine[];
     }[];
   };
+  /** VAT per rate (Shopify may list a rate more than once). */
+  taxLines: { ratePercentage: number | null; priceSet: Money }[];
   totalPriceSet: Money;
   totalTaxSet: Money | null;
-  totalDiscountsSet: Money | null;
 }
 
 const ADDRESS_FIELDS = `
@@ -116,10 +117,13 @@ const INVOICE_ORDER_QUERY = `#graphql
   query InvoiceOrder($id: ID!, $ns: String!, $key: String!) {
     order(id: $id) {
       id
+      name
+      processedAt
       sourceName
       email
       taxesIncluded
       displayFinancialStatus
+      customAttributes { key value }
       metafield(namespace: $ns, key: $key) {
         value
       }
@@ -148,9 +152,9 @@ const INVOICE_ORDER_QUERY = `#graphql
           taxLines { ratePercentage }
         }
       }
+      taxLines { ratePercentage priceSet { shopMoney { amount } } }
       totalPriceSet { shopMoney { amount } }
       totalTaxSet { shopMoney { amount } }
-      totalDiscountsSet { shopMoney { amount } }
     }
   }
 `;
@@ -222,22 +226,43 @@ function buildItems(order: InvoiceOrder): Item[] {
   return items;
 }
 
-function buildTotals(order: InvoiceOrder): Total {
+function buildTotals(order: InvoiceOrder, items: Item[]): Total {
   const totalGross = amountOf(order.totalPriceSet);
-  const tax = amountOf(order.totalTaxSet);
+  const totalTax = amountOf(order.totalTaxSet);
+
+  const taxByRate = new Map<number, number>();
+  for (const line of order.taxLines ?? []) {
+    const rate = normalizeRate(Number(line.ratePercentage));
+    taxByRate.set(rate, (taxByRate.get(rate) ?? 0) + amountOf(line.priceSet));
+  }
+  // Untaxed positions (e.g. Pfand) show up as a 0 % row, as on invoices from the generator.
+  if (items.some((item) => item.tax === 0) && !taxByRate.has(0)) taxByRate.set(0, 0);
+
   return {
-    totalNet: totalGross - tax,
-    discount: amountOf(order.totalDiscountsSet),
-    with20: tax,
-    with0: 0,
+    totalNet: round2(totalGross - totalTax),
+    totalTax,
     totalGross,
+    byRate: [...taxByRate]
+      .map(([rate, tax]) => ({ rate, tax: round2(tax) }))
+      .sort((a, b) => b.rate - a.rate),
   };
 }
 
 const PAID_STATUSES = new Set(["PAID", "AUTHORIZED", "PARTIALLY_REFUNDED", "REFUNDED"]);
 
+function isPaymentType(value: string): value is PaymentType {
+  return (PAYMENT_TYPES as readonly string[]).includes(value);
+}
+
 function buildData(order: InvoiceOrder): Data {
   const customer = order.customer;
+  // Orders from the invoice generator carry the invoice's own fields as custom attributes, so
+  // downloading the invoice again reproduces it (dates, UID, reference, payment type, hint).
+  const fromGenerator = order.sourceName === "pumpshot-invoice";
+  const attributes = new Map(
+    (order.customAttributes ?? []).map(({ key, value }) => [key, (value ?? "").trim()]),
+  );
+  const attribute = (key: string) => (fromGenerator ? (attributes.get(key) ?? "") : "");
   const address = order.billingAddress ?? customer?.defaultAddress ?? null;
 
   const customerName =
@@ -253,29 +278,38 @@ function buildData(order: InvoiceOrder): Data {
     "\n" +
     (address?.country || "No country provided!");
 
-  const paymenttype: PaymentType = PAID_STATUSES.has(order.displayFinancialStatus ?? "")
-    ? "Onlinezahlung"
-    : "Offen";
+  const storedPayment = attribute("payment_type");
+  const paymenttype: PaymentType = isPaymentType(storedPayment)
+    ? storedPayment
+    : PAID_STATUSES.has(order.displayFinancialStatus ?? "")
+      ? "Onlinezahlung"
+      : "Offen";
 
-  const today = formatInvoiceDate();
+  // The order date, not the download date: the same invoice must look the same every time.
+  const orderDate = formatInvoiceDate(order.processedAt ? new Date(order.processedAt) : new Date());
+  const invoiceDate = attribute("invoice_date") || orderDate;
 
   return {
-    orderNumber: order.id.split("/").pop() ?? "",
-    invoiceDate: today,
-    deliveryDate: today,
+    orderNumber: fromGenerator ? attribute("order_number") : order.name,
+    invoiceDate,
+    deliveryDate: attribute("delivery_date") || invoiceDate,
     paymenttype,
-    customerNumber: customer?.id ? (customer.id.split("/").pop() ?? "") : "No id provided!",
-    refrence: "",
+    customerNumber: fromGenerator
+      ? attribute("customer_number")
+      : customer?.id
+        ? (customer.id.split("/").pop() ?? "")
+        : "No id provided!",
+    refrence: attribute("reference"),
     contactPerson: COMPANY.contactPerson,
     email: COMPANY.email,
     customerEmail: order.email || customer?.defaultEmailAddress?.emailAddress || "",
     customerName,
     customerAddress,
-    customerUID: "",
+    customerUID: attribute("customer_uid"),
     company: COMPANY.name,
     companyAddress: COMPANY_ADDRESS,
     companyUID: COMPANY.uid,
-    hint: buildHint(paymenttype),
+    hint: attribute("hint") || buildHint(paymenttype),
   };
 }
 
@@ -318,22 +352,30 @@ export const action = async ({ request }: { request: Request }) => {
     console.log(`[invoice] assigned missing invoice id ${invoiceId} to ${orderId}`);
   }
 
+  const items = buildItems(order);
   const doc = await buildInvoicePdf({
     invoiceId,
     data: buildData(order),
-    items: buildItems(order),
-    totals: buildTotals(order),
+    items,
+    totals: buildTotals(order, items),
     logo: await getLogo(),
     includePaymentQr: false,
   });
 
+  // Header values must be Latin-1: a hand-edited number with e.g. an en dash would otherwise
+  // make the response itself throw. The client decodes X-Invoice-Id again.
+  const fileName = `Rechnung_${invoiceId}.pdf`;
+  const asciiFileName = fileName.replace(/[^\x20-\x7E]|["\\]/g, "_");
   return new Response(Buffer.from(doc.output("arraybuffer")), {
     headers: {
       "Content-Type": "application/pdf",
-      "Content-Disposition": `attachment; filename="Rechnung_${invoiceId}.pdf"`,
+      "Content-Disposition":
+        asciiFileName === fileName
+          ? `attachment; filename="${fileName}"`
+          : `attachment; filename="${asciiFileName}"; filename*=UTF-8''${encodeURIComponent(fileName)}`,
       "Access-Control-Allow-Origin": EXTENSION_ORIGIN,
       "Access-Control-Expose-Headers": "X-Invoice-Id",
-      "X-Invoice-Id": invoiceId,
+      "X-Invoice-Id": encodeURIComponent(invoiceId),
     },
   });
 };

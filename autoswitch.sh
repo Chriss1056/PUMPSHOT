@@ -2,13 +2,18 @@
 # ============================================
 # PUMPSHOT update script (Docker Compose)
 #
-#   ./autoswitch.sh          asks for the new version number
-#   ./autoswitch.sh 1.4      non-interactive version number (still asks to confirm)
-#   ./autoswitch.sh --rollback   switch back to the previously running version
+#   ./autoswitch.sh               asks for the new version number
+#   ./autoswitch.sh 1.4           version number given (still asks to confirm)
+#   ./autoswitch.sh --production  installs the release on the production branch, without
+#                                 questions (used by the weekly timer, see COMMANDS.md)
+#   ./autoswitch.sh --rollback    switch back to the previously running version
 #
 # Steps: git pull → build pumpshot:v<version> → health-check it on a test port →
 # switch with docker compose → automatic rollback if the new version isn't healthy →
 # remove old images (keeps the last KEEP_VERSIONS).
+#
+# A version that failed its health check or was rolled back goes on the skip list
+# (.autoswitch-skip): --production won't install it again, only a newer release.
 # ============================================
 
 set -euo pipefail
@@ -17,13 +22,42 @@ IMAGE="pumpshot"
 CHECK_CONTAINER="pumpshot-check"
 CHECK_PORT="3001"
 DATA_VOLUME="pumpshot-data"
+# Session database on the volume; overrides DATABASE_URL from .env (as in docker-compose.yml).
+SESSION_DB_URL="file:/app/data/sessions.sqlite"
 KEEP_VERSIONS=3
 HEALTH_TIMEOUT=180
+SKIP_FILE=".autoswitch-skip"
+LOCK_FILE=".autoswitch.lock"
+# Release tags: 1.5, v1.5, v2.0.1 ... (the tag without "v" is the version)
+RELEASE_TAG_PATTERN='^v?[0-9][0-9A-Za-z._-]*$'
 
 info() { echo ""; echo ">>> $*"; }
 fail() { echo ""; echo "❌ $*" >&2; exit 1; }
 
 image_exists() { docker image inspect "$1" >/dev/null 2>&1; }
+
+normalize_version() { local v="${1:-}"; echo "${v#v}"; }
+
+# True if version $1 <= version $2 (version sort: 1.10 > 1.9).
+version_le() { [[ "$(printf '%s\n%s\n' "$1" "$2" | sort -V | head -n 1)" == "$1" ]]; }
+
+is_skipped() { [[ -f "$SKIP_FILE" ]] && grep -qxF "$1" "$SKIP_FILE"; }
+
+skip_version() {
+  local version="$1"
+  [[ -n "$version" ]] || return 0
+  is_skipped "$version" || echo "$version" >>"$SKIP_FILE"
+  echo "   v$version is on the skip list now: the weekly deploy won't install it again."
+  echo "   Release a newer version, or install it by hand with ./autoswitch.sh $version"
+  echo "   (or remove the line from $SKIP_FILE)."
+}
+
+# One run at a time (weekly timer and manual runs).
+acquire_lock() {
+  command -v flock >/dev/null 2>&1 || return 0
+  exec 9>"$LOCK_FILE"
+  flock -n 9 || fail "Another autoswitch.sh run is still in progress."
+}
 
 # Waits until a container reports "healthy" (HEALTHCHECK in the Dockerfile).
 wait_for_healthy() {
@@ -73,6 +107,8 @@ rollback() {
   docker tag "$IMAGE:previous" "$IMAGE:current"
   compose_up || fail "Rollback failed as well. Check 'docker compose logs'."
   echo "↩️  Running the previous version again ($(current_version))."
+  echo "   If order webhooks fail afterwards, open PUMPSHOT once in Shopify admin: versions from"
+  echo "   before the switch to expiring access tokens need a new token (see COMMANDS.md)."
 }
 
 cleanup_images() {
@@ -113,12 +149,26 @@ main() {
   # docker-compose.yml declares the volume as external; this is a no-op if it already exists.
   docker volume create "$DATA_VOLUME" >/dev/null
 
-  if [[ "${1:-}" == "--rollback" ]]; then
-    remove_legacy_container
-    rollback
-    docker compose ps
-    exit 0
-  fi
+  acquire_lock
+
+  case "${1:-}" in
+    --rollback)
+      local from
+      from="$(normalize_version "$(current_version)")"
+      remove_legacy_container
+      rollback
+      skip_version "$from"
+      docker compose ps
+      return 0
+      ;;
+    --production)
+      deploy_production
+      return
+      ;;
+    -*)
+      fail "Unknown option: $1"
+      ;;
+  esac
 
   local running version
   running="$(current_version)"
@@ -128,7 +178,7 @@ main() {
   if [[ -z "$version" ]]; then
     read -rp "Enter the NEW version number to build (e.g. 1.1): " version
   fi
-  version="${version#v}"
+  version="$(normalize_version "$version")"
   [[ "$version" =~ ^[0-9A-Za-z._-]+$ ]] || fail "Invalid version number: '$version'"
 
   echo ""
@@ -143,6 +193,62 @@ main() {
   git fetch
   git pull --ff-only
 
+  deploy_version "$version"
+}
+
+# Highest release tag on a commit, without the "v" (empty if there is none).
+release_version_at() {
+  git tag --points-at "$1" | { grep -E "$RELEASE_TAG_PATTERN" || true; } | sed 's/^v//' | sort -V | tail -n 1
+}
+
+# Installs what the production branch on GitHub points to, if it's newer than what runs.
+# Non-interactive: safe to run from a timer.
+deploy_production() {
+  info "Checking the production branch on GitHub..."
+  git fetch --quiet --tags --force origin || fail "git fetch failed. Is GitHub reachable?"
+  local target version running
+  target="$(git rev-parse --verify --quiet 'origin/production^{commit}')" ||
+    fail "There is no production branch on GitHub yet. Tag a release first (see COMMANDS.md)."
+  version="$(release_version_at "$target")"
+  [[ -n "$version" ]] || fail "production (${target:0:9}) has no release tag such as v1.5."
+  running="$(normalize_version "$(current_version)")"
+  echo "Running: ${running:-unknown}   production: $version"
+
+  if [[ "$version" == "$running" ]]; then
+    echo "✅ v$version is already running. Nothing to do."
+    return 0
+  fi
+  if [[ -n "$running" ]] && version_le "$version" "$running"; then
+    echo "✅ The running version (v$running) is newer than production (v$version). Nothing to do."
+    return 0
+  fi
+  if is_skipped "$version"; then
+    echo "⏭️  v$version is on the skip list ($SKIP_FILE): it failed or was rolled back here."
+    echo "   Nothing to do until a newer release is tagged."
+    return 0
+  fi
+
+  info "Updating this checkout to production (v$version)..."
+  if [[ "$(git symbolic-ref --quiet --short HEAD || true)" != "production" ]]; then
+    if git show-ref --verify --quiet refs/heads/production; then
+      git switch --quiet production
+    else
+      git switch --quiet --create production --track origin/production
+    fi
+  fi
+  git merge --ff-only --quiet "$target" ||
+    fail "The local production branch can't be fast-forwarded to GitHub's. Check 'git status' here."
+  [[ "$(git rev-parse HEAD)" == "$target" ]] ||
+    fail "This checkout has commits that aren't on GitHub's production branch. Check 'git log' here."
+
+  deploy_version "$version"
+}
+
+# Builds, health-checks and switches to the code in this checkout as v<version>.
+deploy_version() {
+  local version="$1" running
+  running="$(current_version)"
+
   info "Building $IMAGE:v$version..."
   docker build -t "$IMAGE:v$version" --label "pumpshot.version=v$version" .
 
@@ -150,6 +256,7 @@ main() {
   docker rm -f "$CHECK_CONTAINER" >/dev/null 2>&1 || true
   docker run -d --name "$CHECK_CONTAINER" \
     --env-file .env \
+    -e DATABASE_URL="$SESSION_DB_URL" \
     -v "$DATA_VOLUME:/app/data" \
     -p "$CHECK_PORT:3000" \
     --health-interval=5s \
@@ -158,6 +265,7 @@ main() {
     echo ">>> Logs of the failed check container:"
     docker logs --tail 80 "$CHECK_CONTAINER" || true
     docker rm -f "$CHECK_CONTAINER" >/dev/null 2>&1 || true
+    skip_version "$version"
     fail "v$version did not become healthy. Nothing was switched; ${running:-the old version} is still running."
   fi
   docker rm -f "$CHECK_CONTAINER" >/dev/null
@@ -172,6 +280,7 @@ main() {
   if ! compose_up; then
     docker compose logs --tail 80 || true
     rollback
+    skip_version "$version"
     fail "v$version failed after the switch and was rolled back."
   fi
   echo "✅ Now running v$version."

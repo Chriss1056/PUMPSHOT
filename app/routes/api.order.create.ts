@@ -7,8 +7,12 @@ import {
   InvoiceCounterError,
   createOrderWithInvoiceId,
 } from "../invoice-number.server";
+import { calculateInvoice, normalizeRate } from "../lib/invoice-math";
 
 // ——— Helpers ———
+
+/** A text field from the request body ("" when missing or not a string). */
+const text = (value: unknown): string => (typeof value === "string" ? value : "");
 
 function moneyBag(amount: number, currencyCode: string) {
   const m = { amount: amount.toFixed(2), currencyCode };
@@ -130,53 +134,73 @@ function mapGateway(paymentType: string): string {
   return map[paymentType.toLowerCase()] || "manual";
 }
 
+/**
+ * How the order gets its customer:
+ * - existing customer with this email → linked as is (name and data are never overwritten),
+ * - new email → a new customer is created with the invoice name,
+ * - no email → no customer (Shopify can't tell people apart without one; every invoice would
+ *   create another duplicate). The name and address are still on the order's billing address.
+ */
+type CustomerLink = { existingId: string } | { newEmail: string } | null;
+
+function customerInput(link: CustomerLink, nameParts: string[]) {
+  if (!link) return {};
+  if ("existingId" in link) return { customer: { toAssociate: { id: link.existingId } } };
+  return {
+    customer: {
+      toUpsert: {
+        email: link.newEmail,
+        firstName: nameParts[0] || "",
+        lastName: nameParts.slice(1).join(" ") || "",
+      },
+    },
+  };
+}
+
 function buildOrderInput(
   items: Item[],
-  totals: Total,
   data: Data,
   invoiceId: string,
   shopCurrency: string,
+  customer: CustomerLink,
 ) {
-  const nameParts = data.customerName.trim().split(/\s+/);
+  const customerName = text(data.customerName);
+  const nameParts = customerName.trim().split(/\s+/);
+  const paymentType = text(data.paymenttype);
 
-  const lineItems = items.map((item) => {
-    const discountFactor =
-      item.allowDiscount && item.discount > 0
-        ? 1 - item.discount / 100
-        : 1;
+  // The same amounts as the generator's totals and PDF: gross unit prices in whole cents, VAT
+  // per rate spread over the lines. With taxesIncluded the order total is exactly the sum of
+  // the line totals, so it matches the invoice and the payment to the cent.
+  const amounts = calculateInvoice(items);
 
-    const effectiveUnitNet = +(item.net * discountFactor).toFixed(2);
-    const taxRate = item.tax / 100;
-    const lineNetTotal = +(effectiveUnitNet * item.quantity).toFixed(2);
-    const lineTaxTotal = +(lineNetTotal * taxRate).toFixed(2);
-
-    const computedLineGross = +(lineNetTotal + lineTaxTotal).toFixed(2);
-    if (Math.abs(computedLineGross - item.lineTotalGross) > 0.02) {
+  const lineItems = items.map((item, index) => {
+    const { quantity, unitGross, lineGross, lineTax } = amounts.lines[index];
+    const rate = normalizeRate(item.tax);
+    if (Math.abs(lineGross - Number(item.lineTotalGross)) > 0.005) {
       console.warn(
-        `Line total mismatch for "${item.description}": ` +
-          `computed ${computedLineGross} vs expected ${item.lineTotalGross}`,
+        `Line total for "${item.description}" recalculated: ${item.lineTotalGross} → ${lineGross}`,
       );
     }
 
     return {
       title: item.description,
-      quantity: item.quantity,
-      priceSet: moneyBag(effectiveUnitNet, shopCurrency),
+      quantity,
+      priceSet: moneyBag(unitGross, shopCurrency),
       requiresShipping: false,
-      taxable: item.tax > 0,
-      ...(item.tax > 0 && {
+      taxable: rate > 0,
+      ...(rate > 0 && {
         taxLines: [
           {
-            title: `USt. ${item.tax}%`,
-            rate: taxRate,
-            priceSet: moneyBag(lineTaxTotal, shopCurrency),
+            title: `USt. ${rate}%`,
+            rate: rate / 100,
+            priceSet: moneyBag(lineTax, shopCurrency),
           },
         ],
       }),
     };
   });
 
-  const financialStatus = mapFinancialStatus(data.paymenttype);
+  const financialStatus = mapFinancialStatus(paymentType);
 
   const transactions =
     financialStatus === "PAID"
@@ -184,38 +208,39 @@ function buildOrderInput(
           {
             kind: "SALE" as const,
             status: "SUCCESS" as const,
-            gateway: mapGateway(data.paymenttype),
-            amountSet: moneyBag(totals.totalGross, shopCurrency),
+            gateway: mapGateway(paymentType),
+            amountSet: moneyBag(amounts.totalGross, shopCurrency),
           },
         ]
       : [];
-      
-  const trimmedEmail = data.customerEmail?.trim() || undefined;
+
+  const trimmedEmail = text(data.customerEmail).trim() || undefined;
 
   return {
     sourceName: "pumpshot-invoice",
-    processedAt: parseDate(data.invoiceDate),
+    processedAt: parseDate(text(data.invoiceDate)),
     currency: shopCurrency,
-    taxesIncluded: false,
+    taxesIncluded: true,
     financialStatus,
 
     lineItems,
     ...(transactions.length > 0 && { transactions }),
-    
+
     email: trimmedEmail,
 
     tags: ["generated-order", `invoice_id_${invoiceId}`],
 
+    // Read back when the invoice PDF is downloaded again for this order.
     customAttributes: [
       { key: "invoice_id", value: invoiceId },
-      { key: "order_number", value: data.orderNumber },
-      { key: "invoice_date", value: data.invoiceDate },
-      { key: "delivery_date", value: data.deliveryDate },
-      { key: "payment_type", value: data.paymenttype },
-      { key: "customer_number", value: data.customerNumber },
-      { key: "reference", value: data.refrence },
-      { key: "customer_uid", value: data.customerUID },
-      { key: "hint", value: data.hint },
+      { key: "order_number", value: text(data.orderNumber) },
+      { key: "invoice_date", value: text(data.invoiceDate) },
+      { key: "delivery_date", value: text(data.deliveryDate) },
+      { key: "payment_type", value: paymentType },
+      { key: "customer_number", value: text(data.customerNumber) },
+      { key: "reference", value: text(data.refrence) },
+      { key: "customer_uid", value: text(data.customerUID) },
+      { key: "hint", value: text(data.hint) },
     ],
 
     metafields: [
@@ -227,19 +252,57 @@ function buildOrderInput(
       },
     ],
 
-    customer: {
-      toUpsert: {
-        firstName: nameParts[0] || "",
-        lastName: nameParts.slice(1).join(" ") || "",
-        email: data.customerEmail?.trim() || undefined,
-      },
-    },
+    ...customerInput(customer, nameParts),
 
-    billingAddress: parseAddress(data.customerName, data.customerAddress),
+    billingAddress: parseAddress(customerName, text(data.customerAddress)),
   };
 }
 
+/**
+ * Rejects malformed requests BEFORE an invoice number is allocated: an exception while building
+ * the order would otherwise count as an attempt and leave a gap in the numbering.
+ */
+function invalidRequest(items: unknown, data: unknown): string | null {
+  if (!Array.isArray(items) || items.length === 0) {
+    return "Mindestens eine Position ist erforderlich.";
+  }
+  const validItem = (item: unknown) => {
+    const i = item as Partial<Item> | null;
+    return (
+      !!i &&
+      typeof i.description === "string" &&
+      [i.quantity, i.gross, i.tax].every((n) => Number.isFinite(n)) &&
+      (i.discount === undefined || Number.isFinite(i.discount))
+    );
+  };
+  if (!items.every(validItem)) return "Ungültige Position in der Rechnung.";
+  const d = data as Partial<Data> | null;
+  if (!d || typeof d.customerName !== "string" || typeof d.customerAddress !== "string") {
+    return "Name und Adresse des Empfängers fehlen.";
+  }
+  return null;
+}
+
 // ——— Queries & Mutations ———
+
+const CUSTOMER_BY_EMAIL_QUERY = `#graphql
+  query CustomerByEmail($email: String!) {
+    customerByIdentifier(identifier: { emailAddress: $email }) {
+      id
+    }
+  }
+`;
+
+/** Deliberately loose: Shopify does the real check; this only catches obvious typos early. */
+const EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+async function findCustomerLink(admin: AdminApiContext, email: string): Promise<CustomerLink> {
+  if (!email) return null;
+  const res = await admin.graphql(CUSTOMER_BY_EMAIL_QUERY, { variables: { email } });
+  const json = await res.json();
+  const id: string | undefined = json.data?.customerByIdentifier?.id;
+  return id ? { existingId: id } : { newEmail: email };
+}
 
 const SHOP_CURRENCY_QUERY = `#graphql
   query shopCurrency {
@@ -335,18 +398,23 @@ export async function action({ request }: ActionFunctionArgs) {
   const { admin } = await authenticate.admin(request);
   const body = await request.json().catch(() => null);
 
-  // The invoice number is allocated here on the server; a client-supplied one is ignored.
-  const { items, totals, data } = (body ?? {}) as {
-    items?: Item[];
-    totals?: Total;
-    data?: Data;
-  };
+  // The invoice number is allocated here on the server; a client-supplied one is ignored, and
+  // so are client-calculated totals (the amounts are calculated from the items).
+  const { items, data } = (body ?? {}) as { items?: Item[]; data?: Data };
 
-  if (!Array.isArray(items) || items.length === 0 || !totals || !data) {
+  const invalid = invalidRequest(items, data);
+  if (invalid || !items || !data) {
+    return jsonResponse(
+      { success: false, errors: [{ field: "items", message: invalid ?? "Ungültige Anfrage." }] },
+      400,
+    );
+  }
+  const customerEmail = text(data.customerEmail).trim();
+  if (customerEmail && !EMAIL_PATTERN.test(customerEmail)) {
     return jsonResponse(
       {
         success: false,
-        errors: [{ field: "items", message: "Mindestens eine Position ist erforderlich." }],
+        errors: [{ field: "customerEmail", message: `Die E-Mail-Adresse „${customerEmail}“ ist ungültig.` }],
       },
       400,
     );
@@ -357,13 +425,15 @@ export async function action({ request }: ActionFunctionArgs) {
     const shopResult = await shopRes.json();
     const shopCurrency: string =
       shopResult.data?.shop?.currencyCode ?? "EUR";
+    // Looked up before a number is allocated, so a failure here can't leave a gap.
+    const customer = await findCustomerLink(admin, customerEmail);
 
     const { invoiceId, created, result } = await createOrderWithInvoiceId(
       admin,
       async (allocatedId) => {
         const payload = await runOrderCreate(
           admin,
-          buildOrderInput(items, totals, data, allocatedId, shopCurrency),
+          buildOrderInput(items, data, allocatedId, shopCurrency, customer),
         );
         // An order that exists has used its number, whatever else the response says.
         return { orderId: payload.order?.id ?? null, result: payload };

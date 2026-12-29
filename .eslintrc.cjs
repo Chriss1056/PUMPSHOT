@@ -77,6 +77,17 @@ module.exports = {
       ],
     },
 
+    // Tests: fakes and mocks stand in for Shopify's loosely typed responses.
+    {
+      files: ["tests/**/*.ts"],
+      env: {
+        node: true,
+      },
+      rules: {
+        "@typescript-eslint/no-explicit-any": "off",
+      },
+    },
+
     // Node
     {
       files: [

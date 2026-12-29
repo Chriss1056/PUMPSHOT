@@ -36,12 +36,21 @@ export class InvoiceCounterError extends Error {
 const state = globalThis as typeof globalThis & {
   __pumpshotInvoiceLock?: Promise<void>;
   /**
-   * Only set while advancing the counter failed after a number was used: `stale` is the value
-   * still stored in the shop metafield, `next` the value that should have been written. As soon
-   * as the stored value differs from `stale` (written later, or edited by hand), it is ignored.
+   * Only set while advancing the counter failed after a number was used: `stale` and
+   * `staleUpdatedAt` describe the shop metafield as it still is, `next` is the value that should
+   * have been written. It is written as soon as possible (see repairPendingCounter). As soon as
+   * the metafield changes in any way (written later, or saved by hand, even with the same
+   * value), it is ignored: a manual value always wins.
    */
-  __pumpshotPendingCounter?: { stale: string | null; next: string };
+  __pumpshotPendingCounter?: { stale: string | null; staleUpdatedAt: string | null; next: string };
 };
+
+interface CounterRead {
+  shopId: string;
+  counter: string | null;
+  /** When the shop metafield was last written (null if it doesn't exist). */
+  updatedAt: string | null;
+}
 
 // ────────────────────────────────────────────────────────
 //  Pure helpers
@@ -94,10 +103,17 @@ export function incrementInvoiceId(invoiceId: string): string {
   return formatInvoiceId({ year: parsed.year, seq: parsed.seq + 1 });
 }
 
-/** The stored counter, unless this process failed to advance it and nobody changed it since. */
-function effectiveCounter(stored: string | null): string | null {
+/** True while the shop metafield is exactly as it was when advancing it failed. */
+function pendingApplies(read: CounterRead): boolean {
   const pending = state.__pumpshotPendingCounter;
-  return pending && pending.stale === stored ? pending.next : stored;
+  return (
+    !!pending && pending.stale === read.counter && pending.staleUpdatedAt === read.updatedAt
+  );
+}
+
+/** The stored counter, unless this process failed to advance it and nobody changed it since. */
+function effectiveCounter(read: CounterRead): string | null {
+  return pendingApplies(read) ? state.__pumpshotPendingCounter!.next : read.counter;
 }
 
 // ────────────────────────────────────────────────────────
@@ -129,6 +145,7 @@ const SHOP_COUNTER_QUERY = `#graphql
       id
       metafield(namespace: $ns, key: $key) {
         value
+        updatedAt
       }
     }
   }
@@ -149,6 +166,7 @@ const METAFIELDS_SET = `#graphql
     metafieldsSet(metafields: $metafields) {
       metafields {
         id
+        updatedAt
       }
       userErrors {
         field
@@ -159,29 +177,47 @@ const METAFIELDS_SET = `#graphql
   }
 `;
 
-async function readCounter(
-  admin: AdminApiContext,
-): Promise<{ shopId: string; counter: string | null }> {
+async function readCounter(admin: AdminApiContext): Promise<CounterRead> {
   const res = await admin.graphql(SHOP_COUNTER_QUERY, {
     variables: { ns: INVOICE_NAMESPACE, key: INVOICE_KEY },
   });
   const json = await res.json();
   const shopId: string | undefined = json.data?.shop?.id;
   if (!shopId) throw new Error("Could not resolve shop id");
-  return { shopId, counter: json.data?.shop?.metafield?.value ?? null };
+  const metafield = json.data?.shop?.metafield;
+  return { shopId, counter: metafield?.value ?? null, updatedAt: metafield?.updatedAt ?? null };
+}
+
+/**
+ * Writes a counter value this process couldn't write earlier, so the shop metafield (what you
+ * see in Shopify admin) and the app agree again. Dropped instead when the metafield changed in
+ * the meantime. Call inside the lock.
+ */
+async function repairPendingCounter(admin: AdminApiContext, read: CounterRead): Promise<CounterRead> {
+  const pending = state.__pumpshotPendingCounter;
+  if (!pending) return read;
+  if (!pendingApplies(read)) {
+    // Written or edited since the failed write: the stored value wins.
+    state.__pumpshotPendingCounter = undefined;
+    return read;
+  }
+  try {
+    const updatedAt = await setInvoiceMetafield(admin, read.shopId, pending.next);
+    state.__pumpshotPendingCounter = undefined;
+    console.log(`[invoice] shop counter set to ${pending.next} (earlier write had failed).`);
+    return { ...read, counter: pending.next, updatedAt };
+  } catch (err) {
+    console.error(`[invoice] setting the shop counter to ${pending.next} failed again:`, err);
+    return read;
+  }
 }
 
 /** Reads the counter for an allocation (call inside the lock). */
 async function readCounterForAllocation(
   admin: AdminApiContext,
-): Promise<{ shopId: string; counter: string | null; invoiceId: string }> {
-  const { shopId, counter } = await readCounter(admin);
-  const pending = state.__pumpshotPendingCounter;
-  if (pending && pending.stale !== counter) {
-    // The counter was written or edited since the failed write: the stored value wins.
-    state.__pumpshotPendingCounter = undefined;
-  }
-  return { shopId, counter, invoiceId: resolveNextInvoiceId(effectiveCounter(counter)) };
+): Promise<CounterRead & { invoiceId: string }> {
+  const read = await repairPendingCounter(admin, await readCounter(admin));
+  return { ...read, invoiceId: resolveNextInvoiceId(effectiveCounter(read)) };
 }
 
 export async function getOrderInvoiceId(
@@ -195,11 +231,12 @@ export async function getOrderInvoiceId(
   return json.data?.order?.metafield?.value || null;
 }
 
+/** Returns the metafield's new updatedAt. */
 async function setInvoiceMetafield(
   admin: AdminApiContext,
   ownerId: string,
   value: string,
-): Promise<void> {
+): Promise<string | null> {
   const res = await admin.graphql(METAFIELDS_SET, {
     variables: {
       metafields: [
@@ -218,6 +255,7 @@ async function setInvoiceMetafield(
   if (errors.length > 0) {
     throw new Error(`metafieldsSet failed for ${ownerId}: ${JSON.stringify(errors)}`);
   }
+  return json.data?.metafieldsSet?.metafields?.[0]?.updatedAt ?? null;
 }
 
 /** Sets the shop counter to the number after `issued`. Returns false if every attempt failed. */
@@ -243,20 +281,18 @@ async function advanceCounter(
   return false;
 }
 
-/** Marks `invoiceId` as used. If the counter can't be written, this process remembers it. */
-async function markUsed(
-  admin: AdminApiContext,
-  shopId: string,
-  storedCounter: string | null,
-  invoiceId: string,
-): Promise<void> {
-  if (await advanceCounter(admin, shopId, invoiceId)) return;
+/**
+ * Marks `invoiceId` as used. If the counter can't be written, this process remembers it and
+ * writes it on the next read (preview or allocation).
+ */
+async function markUsed(admin: AdminApiContext, read: CounterRead, invoiceId: string): Promise<void> {
+  if (await advanceCounter(admin, read.shopId, invoiceId)) return;
   const next = incrementInvoiceId(invoiceId);
-  state.__pumpshotPendingCounter = { stale: storedCounter, next };
+  state.__pumpshotPendingCounter = { stale: read.counter, staleUpdatedAt: read.updatedAt, next };
   console.error(
-    `[invoice] ${invoiceId} was used but the shop counter could not be advanced. This process ` +
-      `continues with ${next}; if the app restarts before the next invoice, set ` +
-      `${INVOICE_NAMESPACE}.${INVOICE_KEY} to ${next} by hand.`,
+    `[invoice] ${invoiceId} was used but the shop counter could not be advanced. The app ` +
+      `continues with ${next} and retries the write on the next read; if the app restarts ` +
+      `before that, set ${INVOICE_NAMESPACE}.${INVOICE_KEY} to ${next} by hand.`,
   );
 }
 
@@ -288,10 +324,15 @@ async function ensureOrderInvoiceId(
 //  Public API
 // ────────────────────────────────────────────────────────
 
-/** The number the next invoice will receive (read-only, for display). */
+/** The number the next invoice will receive (for display; repairs a counter that lags behind). */
 export async function peekNextInvoiceId(admin: AdminApiContext): Promise<string> {
-  const { counter } = await readCounter(admin);
-  return resolveNextInvoiceId(effectiveCounter(counter));
+  if (!state.__pumpshotPendingCounter) {
+    return resolveNextInvoiceId(effectiveCounter(await readCounter(admin)));
+  }
+  return withInvoiceLock(async () => {
+    const read = await repairPendingCounter(admin, await readCounter(admin));
+    return resolveNextInvoiceId(effectiveCounter(read));
+  });
 }
 
 /**
@@ -327,19 +368,20 @@ export async function createOrderWithInvoiceId<T>(
   create: (invoiceId: string) => Promise<{ orderId: string | null; result: T }>,
 ): Promise<{ invoiceId: string; created: boolean; result: T }> {
   return withInvoiceLock(async () => {
-    const { shopId, counter, invoiceId } = await readCounterForAllocation(admin);
+    const read = await readCounterForAllocation(admin);
+    const { invoiceId } = read;
 
     let outcome: { orderId: string | null; result: T };
     try {
       outcome = await create(invoiceId);
     } catch (err) {
       // Unknown whether Shopify created the order: burn the number rather than risk a duplicate.
-      await markUsed(admin, shopId, counter, invoiceId);
+      await markUsed(admin, read, invoiceId);
       throw err;
     }
 
     if (outcome.orderId) {
-      await markUsed(admin, shopId, counter, invoiceId);
+      await markUsed(admin, read, invoiceId);
       await ensureOrderInvoiceId(admin, outcome.orderId, invoiceId);
     }
     return { invoiceId, created: outcome.orderId !== null, result: outcome.result };

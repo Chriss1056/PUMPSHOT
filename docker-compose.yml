@@ -21,6 +21,10 @@ services:
     container_name: pumpshot
     restart: unless-stopped
     env_file: .env
+    environment:
+      # Always the session database on the volume, whatever DATABASE_URL in .env says
+      # (`environment` wins over `env_file`). Must match SESSION_DB_URL in autoswitch.sh.
+      DATABASE_URL: file:/app/data/sessions.sqlite
     ports:
       - "3000:3000"
     volumes:

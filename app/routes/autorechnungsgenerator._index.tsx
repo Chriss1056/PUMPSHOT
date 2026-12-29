@@ -68,7 +68,14 @@ export default function Index() {
           throw new Error(body?.error || `HTTP ${response.status}`);
         }
 
-        const invoiceId = response.headers.get('x-invoice-id') || 'RE';
+        // Sent URI-encoded (header values must be Latin-1).
+        const rawInvoiceId = response.headers.get("x-invoice-id") || "";
+        let invoiceId = rawInvoiceId || "RE";
+        try {
+          invoiceId = decodeURIComponent(rawInvoiceId) || "RE";
+        } catch {
+          // Not encoded (older server version): use as is.
+        }
         const blob = await response.blob();
         pdf.current = { url: URL.createObjectURL(blob), fileName: `Rechnung_${invoiceId}.pdf` };
         download();

@@ -9,6 +9,7 @@ import {
   type PaymentType,
 } from "../../lib/invoice-hints";
 import { atToIso, formatEuro, isoToAt } from "../../lib/format";
+import { calculateInvoice, effectiveDiscount, formatRate, priceItem } from "../../lib/invoice-math";
 
 /** Two columns when there is room, one column in narrow windows. */
 const TWO_COLUMNS = "@container (inline-size > 560px) 1fr 1fr, 1fr";
@@ -53,16 +54,14 @@ function recalculateItem(item: Item): Item {
   const updated: Item = { ...item };
   const quantity = Math.max(1, updated.quantity);
   const taxFactor = 1 + updated.tax / 100;
-  const discountFactor = 1 - updated.discount / 100;
+  const discountFactor = 1 - effectiveDiscount(updated) / 100;
 
   switch (updated.inputMode as InputMode) {
     case "net":
       updated.gross = updated.net * taxFactor;
-      updated.lineTotalGross = updated.gross * quantity * discountFactor;
       break;
     case "gross":
       updated.net = updated.gross / taxFactor;
-      updated.lineTotalGross = updated.gross * quantity * discountFactor;
       break;
     case "lineTotalGross":
       // With a 100 % discount the unit price can't be derived from the total; keep it.
@@ -72,20 +71,10 @@ function recalculateItem(item: Item): Item {
       }
       break;
   }
+  // What is actually charged (and sent to Shopify): unit price after discount in whole cents
+  // × quantity. A typed total that isn't a whole-cent unit price × quantity is adjusted to one.
+  updated.lineTotalGross = priceItem(updated).lineGross;
   return updated;
-}
-
-function calculateTotals(items: Item[]): Total {
-  const totals: Total = { totalNet: 0, discount: 0, with20: 0, with0: 0, totalGross: 0 };
-  for (const item of items) {
-    const net = item.lineTotalGross / (1 + item.tax / 100);
-    const tax = Math.max(0, item.lineTotalGross - net);
-    totals.totalNet += Math.max(0, net);
-    totals.totalGross += item.lineTotalGross;
-    if (Math.abs(item.tax) < 1e-9) totals.with0 += tax;
-    else totals.with20 += tax;
-  }
-  return totals;
 }
 
 /** 20 → "20", 7.5 → "7.5" (number fields expect a dot). */
@@ -104,7 +93,7 @@ interface InvoiceGeneratorProps {
 export default function InvoiceGenerator({ active = true }: InvoiceGeneratorProps) {
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
-  const [showBetaNotice, setShowBetaNotice] = useState(true);
+  const [showReleaseNotice, setShowReleaseNotice] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [fieldErrors, setFieldErrors] = useState<Partial<Record<keyof Data, string>>>({});
@@ -133,7 +122,7 @@ export default function InvoiceGenerator({ active = true }: InvoiceGeneratorProp
     hint: buildHint("Onlinezahlung"),
   });
 
-  const totals = useMemo(() => calculateTotals(items), [items]);
+  const totals: Total = useMemo(() => calculateInvoice(items), [items]);
 
   /** Shows the number the next invoice will receive. The server assigns it on creation. */
   const refreshNextInvoiceId = useCallback(async (): Promise<void> => {
@@ -280,7 +269,8 @@ export default function InvoiceGenerator({ active = true }: InvoiceGeneratorProp
     const res = await fetch("api/order/create", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ items, totals, data }),
+      // The server calculates the amounts itself (same rules as the totals shown here).
+      body: JSON.stringify({ items, data }),
     });
     const result = await res.json().catch(() => null);
 
@@ -308,7 +298,8 @@ export default function InvoiceGenerator({ active = true }: InvoiceGeneratorProp
         items,
         totals,
         logo: logo ? { data: logo, width: logo.width, height: logo.height } : null,
-        includePaymentQr: true,
+        // A transfer QR code only makes sense while the invoice is still to be paid.
+        includePaymentQr: data.paymenttype === "Überweisung" || data.paymenttype === "Offen",
       });
       doc.save(`Rechnung_${invoiceId}.pdf`);
       setNotice(`Bestellung angelegt und Rechnung ${invoiceId} erstellt. Das Formular wurde für die nächste Rechnung geleert.`);
@@ -350,9 +341,9 @@ export default function InvoiceGenerator({ active = true }: InvoiceGeneratorProp
 
   return (
     <s-stack gap="base">
-      {showBetaNotice && (
-        <s-banner heading="Beta" tone="info" dismissible onDismiss={() => setShowBetaNotice(false)}>
-          Die automatische Bestellanlage befindet sich noch in der Testphase. Bitte angelegte Bestellungen kurz prüfen.
+      {showReleaseNotice && (
+        <s-banner heading="Release Candidate" tone="info" dismissible onDismiss={() => setShowReleaseNotice(false)}>
+          Die automatische Bestellanlage ist ein Release Candidate und für den Einsatz freigegeben. Bitte Auffälligkeiten melden.
         </s-banner>
       )}
       {error && (
@@ -481,14 +472,12 @@ export default function InvoiceGenerator({ active = true }: InvoiceGeneratorProp
                     <s-text>Gesamtbetrag netto</s-text>
                     <s-text>{formatEuro(totals.totalNet)}</s-text>
                   </s-grid>
-                  <s-grid gridTemplateColumns="1fr auto" gap="base">
-                    <s-text>zzgl. Umsatzsteuer 20 %</s-text>
-                    <s-text>{formatEuro(totals.with20)}</s-text>
-                  </s-grid>
-                  <s-grid gridTemplateColumns="1fr auto" gap="base">
-                    <s-text>zzgl. Umsatzsteuer 0 %</s-text>
-                    <s-text>{formatEuro(totals.with0)}</s-text>
-                  </s-grid>
+                  {totals.byRate.map(({ rate, tax }) => (
+                    <s-grid key={rate} gridTemplateColumns="1fr auto" gap="base">
+                      <s-text>zzgl. Umsatzsteuer {formatRate(rate)} %</s-text>
+                      <s-text>{formatEuro(tax)}</s-text>
+                    </s-grid>
+                  ))}
                   <s-divider />
                   <s-grid gridTemplateColumns="1fr auto" gap="base">
                     <s-text type="strong">Gesamtbetrag brutto</s-text>
